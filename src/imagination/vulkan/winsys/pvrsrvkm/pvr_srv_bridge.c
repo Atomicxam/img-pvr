@@ -229,39 +229,7 @@ VkResult pvr_srv_connection_create(int fd, uint64_t *const bvnc_out)
                            out);
    }
 
-   /* 1.11's CONNECT does not return the BVNC. The HWPerf bridge has it, as the string
-    * "B.V.N.C" (RGX_HWPERF_BVNC in rgx_hwperf.h). */
-   struct {
-      uint32_t placeholder;
-   } PACKED bvnc_in = { 0 };
-   struct {
-      char bvnc_string[24]; /* RGX_HWPERF_MAX_BVNC_LEN */
-      uint32_t km_feature_flags;
-      uint8_t units[4];
-      uint32_t eError;
-   } PACKED bvnc_out_struct = { .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED };
-
-   result = CALL(fd,
-                 PVR_SRV_BRIDGE_RGXHWPERF,
-                 PVR_SRV_BRIDGE_RGXHWPERF_RGXGETHWPERFBVNCFEATUREFLAGS,
-                 &bvnc_in,
-                 &bvnc_out_struct);
-   if (result || bvnc_out_struct.eError != PVR_SRV_OK) {
-      return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
-                           "PVR_SRV_BRIDGE_RGXHWPERF_RGXGETHWPERFBVNCFEATUREFLAGS",
-                           bvnc_out_struct);
-   }
-
-   unsigned b, v, n, c;
-   bvnc_out_struct.bvnc_string[sizeof(bvnc_out_struct.bvnc_string) - 1] = '\0';
-   if (sscanf(bvnc_out_struct.bvnc_string, "%u.%u.%u.%u", &b, &v, &n, &c) != 4) {
-      return vk_errorf(NULL,
-                       VK_ERROR_INITIALIZATION_FAILED,
-                       "unexpected BVNC string \"%s\"",
-                       bvnc_out_struct.bvnc_string);
-   }
-
-   *bvnc_out = PVR_BVNC_PACK(b, v, n, c);
+   *bvnc_out = out.ui64PackedBvnc;
 
    return VK_SUCCESS;
 }

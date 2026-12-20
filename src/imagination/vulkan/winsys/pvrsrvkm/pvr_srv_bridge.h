@@ -133,24 +133,22 @@
 #define SUPPORT_BUFFER_SYNC_SET_OFFSET BITFIELD_BIT(11U)
 #define OPTIONS_BIT31 BITFIELD_BIT(31U)
 
-/* XCLIPSE: services DDK 1.11ED5425693 (GE8320): the options its kernel accepts,
- * 0x80002810, measured with mesa-powervr/probe/pvrconn.c. */
-#define SUPPORT_SERVER_SYNC_IMPL_OFFSET BITFIELD_BIT(13U)
+/* DDK 1.13ED5776728 KM options (rgx_options.h): bits 0-4, 6-11, and UM bit 31. */
 #define RGX_BUILD_OPTIONS                                     \
    (SUPPORT_RGX_SET_OFFSET | SUPPORT_BUFFER_SYNC_SET_OFFSET | \
-    SUPPORT_SERVER_SYNC_IMPL_OFFSET | OPTIONS_BIT31)
+    OPTIONS_BIT31)
 
 #define PVR_SRV_BRIDGE_RGXHWPERF 134UL
 #define PVR_SRV_BRIDGE_RGXHWPERF_RGXGETHWPERFBVNCFEATUREFLAGS 4UL
 
 #define PVR_SRV_VERSION_MAJ 1U
-#define PVR_SRV_VERSION_MIN 11U
+#define PVR_SRV_VERSION_MIN 13U
 
 #define PVR_SRV_VERSION                                              \
    (((uint32_t)((uint32_t)(PVR_SRV_VERSION_MAJ) & 0xFFFFU) << 16U) | \
     (((PVR_SRV_VERSION_MIN) & 0xFFFFU) << 0U))
 
-#define PVR_SRV_VERSION_BUILD 5425693
+#define PVR_SRV_VERSION_BUILD 5776728
 
 /*! This flags gets set if the client is 64 Bit compatible. */
 #define PVR_SRV_FLAGS_CLIENT_64BIT_COMPAT BITFIELD_BIT(5U)

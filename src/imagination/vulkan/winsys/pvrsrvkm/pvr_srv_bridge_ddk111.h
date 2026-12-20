@@ -39,8 +39,7 @@ struct ddk111_in_connect {
 struct ddk111_out_connect {
    uint8_t ui8KernelArch;
    uint32_t ui32CapabilityFlags;
-   uint32_t ui32PVRBridges;
-   uint32_t ui32RGXBridges;
+   uint64_t ui64PackedBvnc;
    uint32_t eError;
 } __attribute__((packed));
 
