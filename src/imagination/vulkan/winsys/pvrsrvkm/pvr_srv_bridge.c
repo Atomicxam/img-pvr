@@ -22,9 +22,9 @@
  */
 
 /*
- * XCLIPSE: this file speaks services DDK 1.11 (1.11ED5425693, the PowerVR GE8320 of the Redmi
- * 9C), not 1.17. The bridge structs come from pvr_srv_bridge_ddk111.h, generated from that
- * DDK's own headers. Handles and user pointers are 8 bytes on the wire whatever the client's
+ * XCLIPSE: this file is being adapted to Services DDK 1.13.5776728. Some request and response
+ * structs still come from pvr_srv_bridge_ddk111.h and must be audited against 1.13 before use.
+ * Handles and user pointers are 8 bytes on the wire whatever the client's
  * word size (the kernel is 64-bit), so arrays of handles or pointers are widened to uint64_t
  * before a call; that is what lets the same code run as an armv7 and an arm64 client. Where
  * the Mesa interface asks for something 1.11 does not have, the function says so.
@@ -135,6 +135,14 @@ static int pvr_srv_bridge_call(int fd,
       .in_data_size = input_buffer_size,
       .out_data_size = output_buffer_size,
    };
+
+   if (getenv("PVR_SRV_TRACE_BRIDGES"))
+      fprintf(stderr,
+              "pvr-srv-bridge: group=%u function=%u in=%u out=%u\n",
+              bridge_id,
+              function_id,
+              input_buffer_size,
+              output_buffer_size);
 
    int ret = drmIoctl(fd, DRM_IOCTL_SRVKM_CMD, &cmd);
    if (unlikely(ret))
