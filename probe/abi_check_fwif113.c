@@ -161,15 +161,53 @@ ALIGN_ENTRY(16, offsetof(RGXFWIF_HWRINFOBUF, aui32HwrDmOverranCount));
 ALIGN_ENTRY(17, offsetof(RGXFWIF_HWRINFOBUF, aui32HwrDmRecoveredCount));
 ALIGN_ENTRY(18, offsetof(RGXFWIF_HWRINFOBUF, aui32HwrDmFalseDetectCount));
 
-/* 19..26: the four client commands.  Must stay unknown in the tree. */
-_Static_assert(AT(19) == DDK113_ALIGN_UNKNOWN, "CMDTA size must stay unknown");
-_Static_assert(AT(20) == DDK113_ALIGN_UNKNOWN, "CMDTA regs must stay unknown");
-_Static_assert(AT(21) == DDK113_ALIGN_UNKNOWN, "CMD3D size must stay unknown");
-_Static_assert(AT(22) == DDK113_ALIGN_UNKNOWN, "CMD3D regs must stay unknown");
-_Static_assert(AT(23) == DDK113_ALIGN_UNKNOWN, "CMDTRANSFER size must stay unknown");
-_Static_assert(AT(24) == DDK113_ALIGN_UNKNOWN, "CMDTRANSFER regs must stay unknown");
-_Static_assert(AT(25) == DDK113_ALIGN_UNKNOWN, "CMD_COMPUTE size must stay unknown");
-_Static_assert(AT(26) == DDK113_ALIGN_UNKNOWN, "CMD_COMPUTE regs must stay unknown");
+/* 19..26: the four client commands.
+ *
+ * rgx_fwif_client.h is still not in the kernel drop, so there is nothing here
+ * to compare against -- these cannot be ALIGN_ENTRY.  What can be checked is
+ * that the table and the named constants in pvr_rogue_fwif_ddk113.h cannot
+ * drift apart, and that the one struct this tree actually serialises
+ * (RGXFWIF_CMD_COMPUTE) is exactly the size the firmware reported.
+ *
+ * Provenance of the numbers themselves: SRVCORE/ALIGNMENTCHECK on the device
+ * (FASE 3) and the array recovered from the vendor libsrv_um.so
+ * (tools/read_align_table.py).  Both agree, and both agree with all 35 entries
+ * that ARE proven above, which is what makes them usable.
+ */
+_Static_assert(AT(19) == DDK113_FWIF_CMDTA_SIZE, "CMDTA size");
+_Static_assert(AT(20) == DDK113_FWIF_CMDTA_REGS_OFFSET, "CMDTA regs offset");
+_Static_assert(AT(21) == DDK113_FWIF_CMD3D_SIZE, "CMD3D size");
+_Static_assert(AT(22) == DDK113_FWIF_CMD3D_REGS_OFFSET, "CMD3D regs offset");
+_Static_assert(AT(23) == DDK113_FWIF_CMDTRANSFER_SIZE, "CMDTRANSFER size");
+_Static_assert(AT(24) == DDK113_FWIF_CMDTRANSFER_REGS_OFFSET,
+               "CMDTRANSFER regs offset");
+_Static_assert(AT(25) == DDK113_FWIF_CMD_COMPUTE_SIZE, "CMD_COMPUTE size");
+_Static_assert(AT(26) == DDK113_FWIF_CMD_COMPUTE_REGS_OFFSET,
+               "CMD_COMPUTE regs offset");
+
+/* The struct this tree sends to the firmware must be exactly what the firmware
+ * says the command is.  If someone adds a field, this fails. */
+_Static_assert(sizeof(struct ddk113_fwif_cmd_compute) == AT(25),
+               "the CMD_COMPUTE struct must match the firmware's own size");
+_Static_assert(AT(26) == 0,
+               "a non-zero register offset would mean CMD_COMPUTE has a header "
+               "the struct does not model");
+
+/* The core this is for has none of the features that add registers to the CDM
+ * block in later DDKs; if one of them ever shows up, the 32-byte layout and the
+ * three-device-address reasoning in PART B both stop holding. */
+#if defined(RGX_FEATURE_CDM_USER_MODE_QUEUE)
+#error "CDM_USER_MODE_QUEUE adds CDM_CB registers: re-derive CMD_COMPUTE"
+#endif
+#if defined(RGX_FEATURE_COMPUTE_MORTON_CAPABLE)
+#error "COMPUTE_MORTON_CAPABLE adds CDM_ITEM: re-derive CMD_COMPUTE"
+#endif
+#if defined(RGX_FEATURE_CLUSTER_GROUPING)
+#error "CLUSTER_GROUPING adds COMPUTE_CLUSTER: re-derive CMD_COMPUTE"
+#endif
+#if defined(RGX_FEATURE_TPU_DM_GLOBAL_REGISTERS)
+#error "TPU_DM_GLOBAL_REGISTERS adds TPU_TAG_CDM_CTRL: re-derive CMD_COMPUTE"
+#endif
 
 ALIGN_ENTRY(27, sizeof(RGXFWIF_FREELIST));
 ALIGN_ENTRY(28, offsetof(RGXFWIF_FREELIST, psFreeListDevVAddr));

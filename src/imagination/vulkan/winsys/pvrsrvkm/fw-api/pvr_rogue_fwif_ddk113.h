@@ -231,9 +231,24 @@ _Static_assert(sizeof(struct ddk113_fwif_static_computecontext_state) == 64,
    "offsetof(RGXFWIF_HWPERF_CTL, SelCntr)"
 
 /*
- * The 35 entries measured from the kernel drop, with the 8 unknown slots left
- * at DDK113_ALIGN_UNKNOWN.  probe/abi_check_fwif113.c asserts every one of the
- * 35 against the real headers, so these numbers cannot rot silently.
+ * All 43 entries are now filled in.
+ *
+ *   - The 35 that reference structures present in the kernel drop were
+ *     measured by compiling it, and probe/abi_check_fwif113.c asserts every
+ *     one of them against the real headers, so they cannot rot silently.
+ *   - The 8 client-command entries (19..26) are not in the kernel drop and
+ *     cannot be asserted against anything.  They come from two independent
+ *     readings that agree exactly:
+ *       (a) the firmware itself, via SRVCORE/ALIGNMENTCHECK on this device
+ *           (probe/pvralign, FASE 3);
+ *       (b) the whole 43-word RGXFW_ALIGN_CHECKS_INIT array found verbatim at
+ *           file offset 0x1a0f8 of the stock vendor /vendor/lib64/libsrv_um.so,
+ *           which reports DDK "1.13@5776728" -- the same build as the kernel.
+ *           tools/read_align_table.py re-reads it.
+ *     All 35 proven values match (b) byte for byte as well, which is what
+ *     makes (b) trustworthy for the other 8.
+ *
+ * DDK113_ALIGN_UNKNOWN is kept so a future entry can be marked unknown again.
  */
 #define DDK113_ALIGN_UNKNOWN 0xFFFFFFFFU
 
@@ -256,14 +271,14 @@ _Static_assert(sizeof(struct ddk113_fwif_static_computecontext_state) == 64,
 #define DDK113_ALIGN_V16 2084U /* offsetof(RGXFWIF_HWRINFOBUF, aui32HwrDmOverranCount) */
 #define DDK113_ALIGN_V17 2104U /* offsetof(RGXFWIF_HWRINFOBUF, aui32HwrDmRecoveredCount) */
 #define DDK113_ALIGN_V18 2124U /* offsetof(RGXFWIF_HWRINFOBUF, aui32HwrDmFalseDetectCount) */
-#define DDK113_ALIGN_V19 DDK113_ALIGN_UNKNOWN /* sizeof(RGXFWIF_CMDTA) */
-#define DDK113_ALIGN_V20 DDK113_ALIGN_UNKNOWN /* offsetof(RGXFWIF_CMDTA, sGeomRegs) */
-#define DDK113_ALIGN_V21 DDK113_ALIGN_UNKNOWN /* sizeof(RGXFWIF_CMD3D) */
-#define DDK113_ALIGN_V22 DDK113_ALIGN_UNKNOWN /* offsetof(RGXFWIF_CMD3D, s3DRegs) */
-#define DDK113_ALIGN_V23 DDK113_ALIGN_UNKNOWN /* sizeof(RGXFWIF_CMDTRANSFER) */
-#define DDK113_ALIGN_V24 DDK113_ALIGN_UNKNOWN /* offsetof(RGXFWIF_CMDTRANSFER, sTransRegs) */
-#define DDK113_ALIGN_V25 DDK113_ALIGN_UNKNOWN /* sizeof(RGXFWIF_CMD_COMPUTE) */
-#define DDK113_ALIGN_V26 DDK113_ALIGN_UNKNOWN /* offsetof(RGXFWIF_CMD_COMPUTE, sCDMRegs) */
+#define DDK113_ALIGN_V19 80U /* sizeof(RGXFWIF_CMDTA) */
+#define DDK113_ALIGN_V20 16U /* offsetof(RGXFWIF_CMDTA, sGeomRegs) */
+#define DDK113_ALIGN_V21 320U /* sizeof(RGXFWIF_CMD3D) */
+#define DDK113_ALIGN_V22 16U /* offsetof(RGXFWIF_CMD3D, s3DRegs) */
+#define DDK113_ALIGN_V23 152U /* sizeof(RGXFWIF_CMDTRANSFER) */
+#define DDK113_ALIGN_V24 0U /* offsetof(RGXFWIF_CMDTRANSFER, sTransRegs) */
+#define DDK113_ALIGN_V25 32U /* sizeof(RGXFWIF_CMD_COMPUTE) */
+#define DDK113_ALIGN_V26 0U /* offsetof(RGXFWIF_CMD_COMPUTE, sCDMRegs) */
 #define DDK113_ALIGN_V27 56U /* sizeof(RGXFWIF_FREELIST) */
 #define DDK113_ALIGN_V28 0U /* offsetof(RGXFWIF_FREELIST, psFreeListDevVAddr) */
 #define DDK113_ALIGN_V29 20U /* offsetof(RGXFWIF_FREELIST, ui32MaxPages) */
@@ -327,60 +342,137 @@ _Static_assert(sizeof(struct ddk113_fwif_static_computecontext_state) == 64,
    DDK113_ALIGN_V42
 
 /* ========================================================================
- * PART B - CANDIDATE client command layouts.  NOT PROVEN.  See the header
- * comment.  Everything below is reasoning from the 1.11 reconstruction and
- * the Mesa 1.17 definitions, and may simply be wrong.
+ * PART B - the client kick commands.
+ *
+ * rgx_fwif_client.h is user-mode only and is in neither the Samsung kernel
+ * drop nor the ChromiumOS img-rogue/1.13 drop, so there is still no header to
+ * assert against.  What there IS, now, is hard evidence:
+ *
+ *   sizeof / offsetof(regs), from the firmware and from the vendor
+ *   libsrv_um.so (both agree, see the align-check comment above):
+ *     CMDTA        80   regs @ 16
+ *     CMD3D        320  regs @ 16
+ *     CMDTRANSFER  152  regs @ 0
+ *     CMD_COMPUTE  32   regs @ 0
+ *
+ * Consequences that are settled [VERIFIED]:
+ *   - CMD_COMPUTE and CMDTRANSFER have NO leading RGXFWIF_CMDCOMMON: the
+ *     register block starts at byte 0.  The FASE 3 candidate, which put an
+ *     8-byte cmn first, was wrong.
+ *   - sizeof(RGXFWIF_CMD_COMPUTE) == 32 is confirmed a third time by the
+ *     vendor client library: RGXKickCDM in libsrv_um.so passes the immediate
+ *     32 as ui32CmdSize to bridge (129, 6).  The whole command is the register
+ *     block; there is no flags/frame-number tail.
+ *   - Offset 20 of the command is a 32-bit register that the vendor client
+ *     computes and writes itself, right before the bridge call
+ *     (libsrv_um.so RGXKickCDM, "str w8, [x9, #20]" where x9 is the pointer it
+ *     later passes as psDMCmd).  The value is built as
+ *         ((n << 7) + 0x7e0) & 0xff800   |   <a value cached in the context>
+ *     and 0xff800 >> 11 is exactly RGX_CR_CDM_CONTEXT_PDS1_COMMON_SIZE
+ *     (CLRMSK 0xFFF007FF, SHIFT 11, hwdefs/rogue/km/rgx_cr_defs_km.h), so
+ *     offset 20 holds a CDM_CONTEXT_PDS1-shaped word: ui32CDMResumePDS1.
+ *
+ * What is NOT settled [ASSUMED]:
+ *   - 32 bytes with a u32 pair at 16 and 20 leaves exactly three 8-byte slots,
+ *     at 0, 8 and 24.  For this core (no CDM_USER_MODE_QUEUE, no
+ *     COMPUTE_MORTON_CAPABLE, no CLUSTER_GROUPING, no TPU_DM_GLOBAL_REGISTERS,
+ *     per rgxconfig_km_22.V.104.18.h) the three device addresses a CDM kick
+ *     needs are exactly three: TPU_BORDER_COLOUR_TABLE, CDM_CTRL_STREAM_BASE
+ *     and CDM_CONTEXT_STATE_BASE_ADDR.  So the set is known and only the
+ *     ORDER of the three is not.  Six permutations remain.
+ *   - Which of the two u32s at 16/20 is which: 20 is PDS1 (above), so 16 is
+ *     ui32TPU by elimination.  That is reasoning, not a measurement.
+ *
+ * How the probe copes without knowing the order: see probe/pvrkick.c.  It puts
+ * the SAME device address in all three 8-byte slots, pointing at one page that
+ * is simultaneously a valid terminate-only CDM control stream, a readable
+ * border-colour table and a writeable context-state area.  Whichever slot the
+ * firmware reads as CDM_CTRL_STREAM_BASE, it gets a valid stream, and the other
+ * two reads land on mapped memory instead of faulting.
  * ======================================================================== */
 
-/*
- * RGXFWIF_CMD_COMPUTE candidate.
- *
- * Two things point at a leading RGXFWIF_CMDCOMMON in 1.13 where 1.11 had none:
- * the align-check member is named sCDMRegs/sGeomRegs (the post-1.11 naming,
- * matching Mesa's cmn+regs commands), and 1.17 keeps exactly that shape.  If
- * so offsetof(sCDMRegs) is 8, not 0.  pvralign decides it.
- *
- * The register block is the 1.17 one minus the features this core lacks.  From
- * rgxconfig_km_22.V.104.18.h the GE8320 has none of CDM_USER_MODE_QUEUE,
- * COMPUTE_MORTON_CAPABLE, CLUSTER_GROUPING, TPU_DM_GLOBAL_REGISTERS or
- * GPU_MULTICORE_SUPPORT, and rgxcore_km_22.87.104.18.h does not list BRN 49927.
- * Whether the vendor's 1.13 header drops those fields per-feature or keeps
- * them unconditionally is exactly what the size entry will tell us.
- */
-struct ddk113_fwif_cmd_common_candidate {
-   uint32_t frame_num;
-};
-
-struct ddk113_fwif_cdm_regs_candidate {
-   uint64_t tpu_border_colour_table;
-   uint64_t cdm_ctrl_stream_base;
-   uint64_t cdm_context_state_base_addr;
-   uint32_t tpu;
-   uint32_t cdm_resume_pds1;
-};
-
-struct ddk113_fwif_cmd_compute_candidate {
-   _Alignas(8) struct ddk113_fwif_cmd_common_candidate cmn;
-   _Alignas(8) struct ddk113_fwif_cdm_regs_candidate regs;
-   _Alignas(8) uint32_t flags;
-   uint32_t num_temp_regions;
-};
+/* The client command layout numbers, as a single source of truth.  These are
+ * the align-check values; keeping them as their own macros lets the structs
+ * below be checked against the exact numbers the firmware reported. */
+#define DDK113_FWIF_CMDTA_SIZE 80U
+#define DDK113_FWIF_CMDTA_REGS_OFFSET 16U
+#define DDK113_FWIF_CMD3D_SIZE 320U
+#define DDK113_FWIF_CMD3D_REGS_OFFSET 16U
+#define DDK113_FWIF_CMDTRANSFER_SIZE 152U
+#define DDK113_FWIF_CMDTRANSFER_REGS_OFFSET 0U
+#define DDK113_FWIF_CMD_COMPUTE_SIZE 32U
+#define DDK113_FWIF_CMD_COMPUTE_REGS_OFFSET 0U
 
 /*
- * Gate.  Anything that serialises a kick command must sit behind this, and it
- * must stay undefined in the tree.  Define it only on a build where pvralign
- * has reported "firmware agrees" for indices 19..26 on this exact device, and
- * record the firmware's numbers next to it.
+ * RGXFWIF_CMD_COMPUTE for 1.13 on a 22.87.104.18.
+ *
+ * Laid out by slot rather than by name, because the names of the three 8-byte
+ * slots are not established (see above) and a wrong name is worse than no
+ * name.  Use the ddk113_cdm_cmd_* helpers; do not assign to the slots by hand.
  */
-#if defined(PVR_FWIF113_CMD_LAYOUT_CONFIRMED)
-_Static_assert(PVR_FWIF113_CMD_COMPUTE_SIZE_FW
-                  == sizeof(struct ddk113_fwif_cmd_compute_candidate),
-               "the candidate CMD_COMPUTE does not match the firmware size "
-               "that was passed in; fix the struct, do not raise the gate");
-_Static_assert(PVR_FWIF113_CMD_COMPUTE_REGS_FW
-                  == offsetof(struct ddk113_fwif_cmd_compute_candidate, regs),
-               "the candidate CMD_COMPUTE register offset does not match the "
-               "firmware value that was passed in");
-#endif
+struct ddk113_fwif_cmd_compute {
+   uint64_t u64_slot0;        /* byte 0  : one of the three device addresses */
+   uint64_t u64_slot8;        /* byte 8  : one of the three device addresses */
+   uint32_t ui32TPU;          /* byte 16 : [ASSUMED] RGX_CR_TPU */
+   uint32_t ui32CDMResumePDS1; /* byte 20 : [VERIFIED] CDM_CONTEXT_PDS1 shape */
+   uint64_t u64_slot24;       /* byte 24 : one of the three device addresses */
+};
+
+_Static_assert(sizeof(struct ddk113_fwif_cmd_compute)
+                  == DDK113_FWIF_CMD_COMPUTE_SIZE,
+               "RGXFWIF_CMD_COMPUTE must be exactly the 32 bytes the firmware "
+               "and the vendor libsrv_um.so both report");
+_Static_assert(offsetof(struct ddk113_fwif_cmd_compute, u64_slot0)
+                  == DDK113_FWIF_CMD_COMPUTE_REGS_OFFSET,
+               "the register block starts at byte 0: no leading CMDCOMMON");
+_Static_assert(offsetof(struct ddk113_fwif_cmd_compute, ui32CDMResumePDS1) == 20,
+               "the vendor client writes the PDS1 word at byte 20");
+
+/*
+ * Fill a compute command for a kick whose only device address that really
+ * matters is the control stream.  The same address goes in all three slots on
+ * purpose; see the PART B comment.  dev_addr must be page aligned and the page
+ * must be GPU readable and writeable.
+ */
+static inline void
+ddk113_cdm_cmd_init_all_slots(struct ddk113_fwif_cmd_compute *cmd,
+                              uint64_t dev_addr)
+{
+   cmd->u64_slot0 = dev_addr;
+   cmd->u64_slot8 = dev_addr;
+   cmd->u64_slot24 = dev_addr;
+   cmd->ui32TPU = 0;
+   cmd->ui32CDMResumePDS1 = 0;
+}
+
+/* Same, but only one slot gets the address; for narrowing the permutation down
+ * one experiment at a time.  slot is 0, 8 or 24. */
+static inline void
+ddk113_cdm_cmd_init_one_slot(struct ddk113_fwif_cmd_compute *cmd,
+                             uint64_t dev_addr, unsigned slot)
+{
+   cmd->u64_slot0 = slot == 0 ? dev_addr : 0;
+   cmd->u64_slot8 = slot == 8 ? dev_addr : 0;
+   cmd->u64_slot24 = slot == 24 ? dev_addr : 0;
+   cmd->ui32TPU = 0;
+   cmd->ui32CDMResumePDS1 = 0;
+}
+
+/* ---------------------------------------------------------------- CDM stream
+ *
+ * The control stream format is hardware, not DDK: src/imagination/csbgen/
+ * rogue/cdm.xml.  A block header carries BLOCK_TYPE in bits 30..31, and
+ * CDMCTRL_STREAM_TERMINATE is a single dword with BLOCK_TYPE == 2 and nothing
+ * else, i.e. 0x80000000.  GUARD_SIZE_DEFAULT (64) bytes at the end of the last
+ * valid page must not contain a LINK or TERMINATE block.
+ */
+#define DDK113_CDMCTRL_BLOCK_TYPE_SHIFT 30U
+#define DDK113_CDMCTRL_BLOCK_TYPE_COMPUTE_KERNEL 0U
+#define DDK113_CDMCTRL_BLOCK_TYPE_STREAM_LINK 1U
+#define DDK113_CDMCTRL_BLOCK_TYPE_STREAM_TERMINATE 2U
+#define DDK113_CDMCTRL_STREAM_TERMINATE                                       \
+   ((uint32_t)DDK113_CDMCTRL_BLOCK_TYPE_STREAM_TERMINATE                      \
+    << DDK113_CDMCTRL_BLOCK_TYPE_SHIFT)
+#define DDK113_CDMCTRL_GUARD_SIZE 64U
 
 #endif /* PVR_ROGUE_FWIF_DDK113_H */
