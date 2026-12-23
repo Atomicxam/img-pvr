@@ -1492,9 +1492,30 @@ static void pvr_srv_ddk111_render_target_unref(int fd,
 
 uint32_t pvr_srv_rgx_hwrt_data_fw_addr(void *hwrt_data)
 {
+#if PVR_SRV_DDK_VERSION == 113
+   /* 1.13 has no FW address for a HWRTDataSet: the kick takes the kernel handle
+    * directly (hKMHWRTDataSet in PVRSRV_BRIDGE_IN_RGXKICKTA3D2). Callers on this
+    * version should use the handle itself, not this function; see
+    * PVR_PER_ARCH(srv_winsys_render_submit)'s PVR_SRV_DDK_VERSION == 113 branch. */
+   (void)hwrt_data;
+   return 0;
+#else
    return ((struct pvr_srv_ddk111_hwrt_data *)hwrt_data)->fw_addr;
+#endif
 }
 
+/* 1.13 drops the separate RenderTarget object entirely (no RGXCreateRenderTarget call, no
+ * ui32RenderTarget FW address) and creates BOTH double-buffer RTDatas in one bridge call --
+ * out.hKmHwRTDataSet0/hKmHwRTDataSet1, matching ROGUE_FWIF_NUM_RTDATAS == 2 exactly. The per-
+ * element fields (sPMMlistDevVAddr, ssMacrotileArrayDevVAddr, ssRgnHeaderDevVAddr) are inlined
+ * as explicit 0/1 pairs instead of an array; sTailPtrsDevVAddr and ssRTCDevVAddr stay single
+ * (1.11 only ever read index 0 of those too, regardless of loop index -- checked against the
+ * 1.11 code this replaces). [VERIFICADO] against the kernel's own
+ * generated/rogue/rgxta3d_bridge/common_rgxta3d_bridge.h: PVRSRV_BRIDGE_OUT_RGXCREATEHWRTDATASET
+ * has ONLY the two handles and eError -- no FW address field at all. That is not an omission
+ * in our generator: 1.13 moves the HWRT reference out of the firmware command and into the
+ * kick's own bridge payload (hKMHWRTDataSet in PVRSRV_BRIDGE_IN_RGXKICKTA3D2), so the handle
+ * itself is all a 1.13 kick ever needs -- there is no FW address to extract here. */
 VkResult
 pvr_srv_rgx_create_hwrt_dataset(int fd,
                                 uint64_t flipped_multi_sample_ctl,
@@ -1525,10 +1546,61 @@ pvr_srv_rgx_create_hwrt_dataset(int fd,
                                 uint16_t max_rts,
                                 void **hwrt_dataset_out)
 {
-#if PVR_SRV_DDK_VERSION != 111
-   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
-   return PVR_SRV_UNPORTED("RGXTA3D CreateHWRTData");
-#endif
+#if PVR_SRV_DDK_VERSION == 113
+   /* RGXFW_MAX_FREELISTS = 2: local, then global -- same as every other caller in this file. */
+   uint64_t fl[2] = { h64(free_lists[0]), h64(free_lists[1]) };
+
+   struct ddk113_in_rgxcreatehwrtdataset in = {
+      .ssVHeapTableDevVAddr = vheap_table_dev_adds[0].addr,
+      .sPMMlistDevVAddr0 = pm_mlist_dev_addrs[0].addr,
+      .sPMMlistDevVAddr1 = pm_mlist_dev_addrs[1].addr,
+      .phapsFreeLists = h64(fl),
+      .ui32PPPScreen = ppp_screen,
+      .ui64MultiSampleCtl = multi_sample_ctl,
+      .ui64FlippedMultiSampleCtl = flipped_multi_sample_ctl,
+      .ui32TPCStride = tpc_stride,
+      .sTailPtrsDevVAddr = tail_ptrs_dev_addrs[0].addr,
+      .ui32TPCSize = tpc_size,
+      .ui32TEScreen = te_screen,
+      .ui32TEAA = te_aa,
+      .ui32TEMTILE1 = te_mtile1,
+      .ui32TEMTILE2 = te_mtile2,
+      .ui32MTileStride = mtile_stride,
+      .ui32ui32ISPMergeLowerX = isp_merge_lower_x,
+      .ui32ui32ISPMergeLowerY = isp_merge_lower_y,
+      .ui32ui32ISPMergeUpperX = isp_merge_upper_x,
+      .ui32ui32ISPMergeUpperY = isp_merge_upper_y,
+      .ui32ui32ISPMergeScaleX = isp_merge_scale_x,
+      .ui32ui32ISPMergeScaleY = isp_merge_scale_y,
+      .ssMacrotileArrayDevVAddr0 = macrotile_array_dev_addrs[0].addr,
+      .ssMacrotileArrayDevVAddr1 = macrotile_array_dev_addrs[1].addr,
+      .ssRgnHeaderDevVAddr0 = rgn_header_dev_addrs[0].addr,
+      .ssRgnHeaderDevVAddr1 = rgn_header_dev_addrs[1].addr,
+      .ssRTCDevVAddr = rtc_dev_addrs[0].addr,
+      .ui64uiRgnHeaderSize = rgn_header_size,
+      .ui32ui32ISPMtileSize = isp_mtile_size,
+      .ui16MaxRTs = max_rts,
+   };
+   struct ddk113_out_rgxcreatehwrtdataset out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_RGXTA3D,
+                     PVR_SRV_FN_RGXTA3D_CREATEHWRTDATASET,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
+      return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
+                           "PVR_SRV_BRIDGE_RGXTA3D_RGXCREATEHWRTDATASET",
+                           out);
+   }
+
+   hwrt_dataset_out[0] = (void *)(uintptr_t)out.hKmHwRTDataSet0;
+   hwrt_dataset_out[1] = (void *)(uintptr_t)out.hKmHwRTDataSet1;
+
+   return VK_SUCCESS;
+#else
    struct pvr_srv_ddk111_render_target *rt = calloc(1, sizeof(*rt));
    if (!rt)
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -1628,15 +1700,31 @@ pvr_srv_rgx_create_hwrt_dataset(int fd,
    pvr_srv_ddk111_render_target_unref(fd, rt);
 
    return vk_result;
+#endif
 }
 
 void pvr_srv_rgx_destroy_hwrt_dataset(int fd, void *hwrt_dataset)
 {
-#if PVR_SRV_DDK_VERSION != 111
-   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
-   PVR_SRV_UNPORTED("RGXTA3D DestroyHWRTData");
+#if PVR_SRV_DDK_VERSION == 113
+   struct ddk113_in_rgxdestroyhwrtdataset in = {
+      .hKmHwRTDataSet = (uint64_t)(uintptr_t)hwrt_dataset,
+   };
+   struct ddk113_out_rgxdestroyhwrtdataset out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result = CALL_DESTROY(fd,
+                     PVR_SRV_BRIDGE_RGXTA3D,
+                     PVR_SRV_FN_RGXTA3D_DESTROYHWRTDATASET,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
+      vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
+                    "PVR_SRV_BRIDGE_RGXTA3D_RGXDESTROYHWRTDATASET",
+                    out);
+   }
    return;
-#endif
+#else
    struct pvr_srv_ddk111_hwrt_data *data = hwrt_dataset;
    struct ddk111_in_rgxdestroyhwrtdata in = { .hCleanupCookie = data->cleanup_cookie };
    struct ddk111_out_rgxdestroyhwrtdata out = {
@@ -1656,6 +1744,7 @@ void pvr_srv_rgx_destroy_hwrt_dataset(int fd, void *hwrt_dataset)
 
    pvr_srv_ddk111_render_target_unref(fd, data->rt);
    free(data);
+#endif
 }
 
 /* 1.13 adds hMemCtxPrivData up front -- the free list's own memory context,

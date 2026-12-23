@@ -123,6 +123,23 @@
 #define PVR_SRV_FN_RGXTQ_DESTROYTRANSFERCONTEXT \
    DDK113_BRIDGE_RGXTQ_RGXDESTROYTRANSFERCONTEXT
 
+/*
+ * Fase 7: RGXCreateHWRTDataSet/DestroyHWRTDataSet (ids 0/1, same numbers as
+ * 1.11's CreateHWRTData/DestroyHWRTData -- but NEVER assume that from the
+ * number alone; it is coincidence, re-verified against DDK113_BRIDGE_* like
+ * everything else here) and RGXKickTA3D2 (id 13; 1.11's RGXKickTA3D is 12 --
+ * one slot over, so a 1.11 kick id would hit 1.13's
+ * RGXGetLastRenderContextResetReason instead of a real kick. Good: a wrong id
+ * there reads state instead of submitting garbage to the GPU, but it is
+ * still exactly the kind of silent-wrong-function bug this file exists to
+ * prevent).
+ */
+#define PVR_SRV_FN_RGXTA3D_CREATEHWRTDATASET \
+   DDK113_BRIDGE_RGXTA3D_RGXCREATEHWRTDATASET
+#define PVR_SRV_FN_RGXTA3D_DESTROYHWRTDATASET \
+   DDK113_BRIDGE_RGXTA3D_RGXDESTROYHWRTDATASET
+#define PVR_SRV_FN_RGXTA3D_KICKTA3D2 DDK113_BRIDGE_RGXTA3D_RGXKICKTA3D2
+
 #define PVR_SRV_FN_SRVCORE_CONNECT DDK113_BRIDGE_SRVCORE_CONNECT
 #define PVR_SRV_FN_SRVCORE_DISCONNECT DDK113_BRIDGE_SRVCORE_DISCONNECT
 #define PVR_SRV_FN_SYNC_ALLOCSYNCPRIMITIVEBLOCK \
