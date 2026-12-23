@@ -132,7 +132,9 @@ struct kick_state {
 
    /* sync prim block: the completion evidence */
    uint64_t sync_handle;
-   uint64_t sync_pmr;
+   uint64_t sync_pmr;          /* PMR_LOCAL_EXPORT_HANDLE, not mmap()able */
+   uint64_t sync_ext;          /* process-wide import handle for it */
+   uint64_t sync_map_pmr;      /* PHYSMEM_PMR, the one mmap() accepts */
    uint32_t sync_fw_addr;
    uint32_t sync_block_size;
    volatile uint32_t *sync_map;
@@ -735,8 +737,38 @@ int main(int argc, char **argv)
          printf("    firmware addr    %#" PRIx32 "  block size %" PRIu32 "\n",
                 s.sync_fw_addr, s.sync_block_size);
 
+         /*
+          * hhSyncPMR is a PMR_LOCAL_EXPORT_HANDLE and PVRSRV_MMap() only looks
+          * up PHYSMEM_PMR (HANDLE_TYPE_MISMATCH otherwise).  Turn it into a
+          * process import handle, then import that as a mappable PMR.
+          */
+         struct ddk113_in_pmrmakelocalimporthandle min = {
+            .hBuffer = s.sync_pmr,
+         };
+         struct ddk113_out_pmrmakelocalimporthandle mout = {
+            .eError = 0xdeadbeefU,
+         };
+         if (!call_ok(&s, &o, "MM/PMRMAKELOCALIMPORTHANDLE",
+                      DDK113_BRIDGE_GROUP_MM,
+                      DDK113_BRIDGE_MM_PMRMAKELOCALIMPORTHANDLE, &min,
+                      sizeof(min), &mout, sizeof(mout),
+                      offsetof(__typeof__(mout), eError)))
+            goto teardown;
+         s.sync_ext = mout.hExtMem;
+
+         struct ddk113_in_pmrlocalimportpmr iin = { .hExtHandle = s.sync_ext };
+         struct ddk113_out_pmrlocalimportpmr iout = { .eError = 0xdeadbeefU };
+         if (!call_ok(&s, &o, "MM/PMRLOCALIMPORTPMR", DDK113_BRIDGE_GROUP_MM,
+                      DDK113_BRIDGE_MM_PMRLOCALIMPORTPMR, &iin, sizeof(iin),
+                      &iout, sizeof(iout),
+                      offsetof(__typeof__(iout), eError)))
+            goto teardown;
+         s.sync_map_pmr = iout.hPMR;
+         printf("    mappable PMR     %#" PRIx64 "  size %" PRIu64 "\n",
+                s.sync_map_pmr, (uint64_t)iout.uiSize);
+
          const long page = sysconf(_SC_PAGESIZE);
-         const off_t off = (off_t)((uint64_t)s.sync_pmr * (uint64_t)page);
+         const off_t off = (off_t)((uint64_t)s.sync_map_pmr * (uint64_t)page);
          s.sync_map_size = s.sync_block_size ? s.sync_block_size
                                              : (size_t)page;
          if (s.sync_map_size < (size_t)page)
@@ -1114,6 +1146,29 @@ teardown:
       if (munmap((void *)s.sync_map, s.sync_map_size) < 0)
          printf("  munmap(sync): %s\n", strerror(errno));
       s.sync_map = NULL;
+   }
+
+   if (s.sync_map_pmr) {
+      struct ddk113_in_pmrunrefpmr in = { .hPMR = s.sync_map_pmr };
+      struct ddk113_out_pmrunrefpmr out = { .eError = 0xdeadbeefU };
+      call_destroy(&s, &o, "MM/PMRUNREFPMR", DDK113_BRIDGE_GROUP_MM,
+                   DDK113_BRIDGE_MM_PMRUNREFPMR, &in, sizeof(in), &out,
+                   sizeof(out), E_OFF);
+      s.sync_map_pmr = 0;
+   }
+
+   if (s.sync_ext) {
+      struct ddk113_in_pmrunmakelocalimporthandle in = {
+         .hExtMem = s.sync_ext,
+      };
+      struct ddk113_out_pmrunmakelocalimporthandle out = {
+         .eError = 0xdeadbeefU,
+      };
+      call_destroy(&s, &o, "MM/PMRUNMAKELOCALIMPORTHANDLE",
+                   DDK113_BRIDGE_GROUP_MM,
+                   DDK113_BRIDGE_MM_PMRUNMAKELOCALIMPORTHANDLE, &in,
+                   sizeof(in), &out, sizeof(out), E_OFF);
+      s.sync_ext = 0;
    }
 
    if (s.sync_handle) {
