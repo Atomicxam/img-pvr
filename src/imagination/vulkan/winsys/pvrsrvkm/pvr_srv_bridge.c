@@ -48,6 +48,9 @@
 #include <xf86drm.h>
 
 #include "fw-api/pvr_rogue_fwif_ddk111.h"
+#if PVR_SRV_DDK_VERSION == 113
+#include "fw-api/pvr_rogue_fwif_ddk113.h"
+#endif
 #include "fw-api/pvr_rogue_fwif_shared.h"
 #include "pvr_device_info.h"
 #include "pvr_macros.h"
@@ -997,10 +1000,75 @@ pvr_srv_rgx_create_compute_context(int fd,
                                    uint32_t max_deadline_ms,
                                    void **const compute_context_out)
 {
-#if PVR_SRV_DDK_VERSION != 111
-   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
-   return PVR_SRV_UNPORTED("RGXCMP CreateComputeContext");
-#endif
+#if PVR_SRV_DDK_VERSION == 113
+   /*
+    * 1.13's CreateComputeContext is closer to what this winsys already wants
+    * than 1.11's was: ui64RobustnessAddress, ui32ContextFlags and
+    * ui32MaxDeadlineMS are bridge fields here, where 1.11 had to fold the
+    * robustness address into the static state and drop the other two.  1.11
+    * also carried an sResumeSignalAddr that 1.13 does not have.
+    *
+    * What still has to be translated is the static state itself.  Mesa hands
+    * us the 1.17 shape (56 bytes, 7 registers, no CDM_CONTEXT_STATE_BASE_ADDR);
+    * 1.13 wants 64 bytes with that register first.  Proven sizes, see
+    * probe/abi_check_fwif113.c.
+    */
+   const struct rogue_fwif_static_computecontext_state *state117 =
+      (const void *)static_compute_context_state;
+   struct ddk113_fwif_static_computecontext_state state = { 0 };
+
+   if (static_compute_context_state_size != sizeof(*state117)) {
+      return vk_errorf(NULL, VK_ERROR_INITIALIZATION_FAILED,
+                       "static compute context state is %u bytes, expected %zu",
+                       static_compute_context_state_size, sizeof(*state117));
+   }
+
+   /*
+    * cdm_context_state_base_addr is deliberately left at zero.  Mesa's 1.17
+    * static state has no such field because in 1.17 that register travels in
+    * the kick command instead, and img-pvr's working 1.11 port leaves it zero
+    * too.  [SUPUESTO for 1.13] If a compute kick ever faults on a null context
+    * state base, this is the first thing to suspect.
+    */
+   state.ctx_switch_regs.cdm_context_pds0 = state117->ctx_switch_regs.cdm_context_pds0;
+   state.ctx_switch_regs.cdm_context_pds1 = state117->ctx_switch_regs.cdm_context_pds1;
+   state.ctx_switch_regs.cdm_terminate_pds = state117->ctx_switch_regs.cdm_terminate_pds;
+   state.ctx_switch_regs.cdm_terminate_pds1 = state117->ctx_switch_regs.cdm_terminate_pds1;
+   state.ctx_switch_regs.cdm_resume_pds0 = state117->ctx_switch_regs.cdm_resume_pds0;
+   state.ctx_switch_regs.cdm_context_pds0_b = state117->ctx_switch_regs.cdm_context_pds0_b;
+   state.ctx_switch_regs.cdm_resume_pds0_b = state117->ctx_switch_regs.cdm_resume_pds0_b;
+
+   struct ddk113_in_rgxcreatecomputecontext in = {
+      .ui32Priority = priority,
+      .ui32FrameworkCmdize = RF_CMD_SIZE(reset_framework_cmd_size),
+      .psFrameworkCmd = RF_CMD(reset_framework_cmd_size, reset_framework_cmd),
+      .hPrivData = h64(priv_data),
+      .ui32StaticComputeContextStateSize = sizeof(state),
+      .psStaticComputeContextState = h64(&state),
+      .ui32PackedCCBSizeU88 = ddk111_ccb_sizes(packed_ccb_size, 1),
+      .ui32ContextFlags = context_flags,
+      .ui64RobustnessAddress = robustness_address,
+      .ui32MaxDeadlineMS = max_deadline_ms,
+   };
+   struct ddk113_out_rgxcreatecomputecontext out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_RGXCMP,
+                     PVR_SRV_FN_RGXCMP_CREATECOMPUTECONTEXT,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
+      return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
+                           "PVR_SRV_BRIDGE_RGXCMP_RGXCREATECOMPUTECONTEXT",
+                           out);
+   }
+
+   *compute_context_out = h_ptr(out.hComputeContext);
+
+   return VK_SUCCESS;
+#else
    const struct rogue_fwif_static_computecontext_state *state117 =
       (const void *)static_compute_context_state;
    struct ddk111_fwif_static_computecontext_state state = {
@@ -1044,15 +1112,30 @@ pvr_srv_rgx_create_compute_context(int fd,
    *compute_context_out = h_ptr(out.hComputeContext);
 
    return VK_SUCCESS;
+#endif
 }
 
 void pvr_srv_rgx_destroy_compute_context(int fd, void *compute_context)
 {
-#if PVR_SRV_DDK_VERSION != 111
-   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
-   PVR_SRV_UNPORTED("RGXCMP DestroyComputeContext");
-   return;
-#endif
+#if PVR_SRV_DDK_VERSION == 113
+   struct ddk113_in_rgxdestroycomputecontext in = {
+      .hComputeContext = h64(compute_context),
+   };
+   struct ddk113_out_rgxdestroycomputecontext out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result = CALL_DESTROY(fd,
+                     PVR_SRV_BRIDGE_RGXCMP,
+                     PVR_SRV_FN_RGXCMP_DESTROYCOMPUTECONTEXT,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
+      vk_bridge_err(VK_ERROR_UNKNOWN,
+                    "PVR_SRV_BRIDGE_RGXCMP_RGXDESTROYCOMPUTECONTEXT",
+                    out);
+   }
+#else
    struct ddk111_in_rgxdestroycomputecontext in = {
       .hComputeContext = h64(compute_context),
    };
@@ -1070,6 +1153,7 @@ void pvr_srv_rgx_destroy_compute_context(int fd, void *compute_context)
                     "PVR_SRV_BRIDGE_RGXCMP_RGXDESTROYCOMPUTECONTEXT",
                     out);
    }
+#endif
 }
 
 /* 1.11's compute kick takes no sync PMRs, work group counts or deadline. */
