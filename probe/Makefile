@@ -16,7 +16,7 @@ CFLAGS  ?= -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter
 INC      = -I../src/imagination/vulkan/winsys/pvrsrvkm
 FWINC    = -I../src/imagination/vulkan/winsys/pvrsrvkm
 
-BINS = pvrprobe pvrmem pvralign
+BINS = pvrprobe pvrmem pvralign pvrcompute
 
 all: $(BINS)
 
@@ -29,6 +29,9 @@ pvrmem: pvrmem.c pvr_probe_common.h
 pvralign: pvralign.c pvr_probe_common.h
 	$(CC) $(CFLAGS) $(INC) $(FWINC) -o $@ $<
 
+pvrcompute: pvrcompute.c pvr_probe_common.h
+	$(CC) $(CFLAGS) $(INC) $(FWINC) -o $@ $<
+
 # ---- aarch64 / musl / static -------------------------------------------------
 SYSROOT   ?= $(HOME)/t220_gpu_c/sysroot
 GCCLIBDIR ?= $(firstword $(wildcard $(SYSROOT)/usr/lib/gcc/aarch64-alpine-linux-musl/*))
@@ -36,7 +39,7 @@ XCC       ?= clang
 XFLAGS     = --target=aarch64-alpine-linux-musl -fuse-ld=lld --sysroot=$(SYSROOT) \
              -B$(GCCLIBDIR) -L$(GCCLIBDIR) -static
 
-aarch64: pvrprobe.aarch64 pvrmem.aarch64 pvralign.aarch64
+aarch64: pvrprobe.aarch64 pvrmem.aarch64 pvralign.aarch64 pvrcompute.aarch64
 
 pvrprobe.aarch64: pvrprobe.c pvr_probe_common.h
 	$(XCC) $(XFLAGS) $(CFLAGS) $(INC) -o $@ $<
@@ -45,6 +48,9 @@ pvrmem.aarch64: pvrmem.c pvr_probe_common.h
 	$(XCC) $(XFLAGS) $(CFLAGS) $(INC) -o $@ $<
 
 pvralign.aarch64: pvralign.c pvr_probe_common.h
+	$(XCC) $(XFLAGS) $(CFLAGS) $(INC) $(FWINC) -o $@ $<
+
+pvrcompute.aarch64: pvrcompute.c pvr_probe_common.h
 	$(XCC) $(XFLAGS) $(CFLAGS) $(INC) $(FWINC) -o $@ $<
 
 # ---- ABI proof against the real kernel sources (host only, read-only) --------
@@ -73,6 +79,6 @@ abi-check:
 	@echo "ABI check OK: bridge ids/structs, memalloc flags, capability flags and FWIF structs match DDK 1.13 at $(DDK)"
 
 clean:
-	rm -f $(BINS) pvrprobe.aarch64 pvrmem.aarch64 pvralign.aarch64 abi_check_ddk113.o abi_check_memflags113.o abi_check_caps113.o abi_check_fwif113.o
+	rm -f $(BINS) pvrprobe.aarch64 pvrmem.aarch64 pvralign.aarch64 pvrcompute.aarch64 abi_check_ddk113.o abi_check_memflags113.o abi_check_caps113.o abi_check_fwif113.o
 
 .PHONY: all aarch64 abi-check clean
