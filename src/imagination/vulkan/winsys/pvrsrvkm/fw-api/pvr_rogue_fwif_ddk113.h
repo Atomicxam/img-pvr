@@ -372,23 +372,46 @@ _Static_assert(sizeof(struct ddk113_fwif_static_computecontext_state) == 64,
  *     (CLRMSK 0xFFF007FF, SHIFT 11, hwdefs/rogue/km/rgx_cr_defs_km.h), so
  *     offset 20 holds a CDM_CONTEXT_PDS1-shaped word: ui32CDMResumePDS1.
  *
- * What is NOT settled [ASSUMED]:
- *   - 32 bytes with a u32 pair at 16 and 20 leaves exactly three 8-byte slots,
- *     at 0, 8 and 24.  For this core (no CDM_USER_MODE_QUEUE, no
- *     COMPUTE_MORTON_CAPABLE, no CLUSTER_GROUPING, no TPU_DM_GLOBAL_REGISTERS,
- *     per rgxconfig_km_22.V.104.18.h) the three device addresses a CDM kick
- *     needs are exactly three: TPU_BORDER_COLOUR_TABLE, CDM_CTRL_STREAM_BASE
- *     and CDM_CONTEXT_STATE_BASE_ADDR.  So the set is known and only the
- *     ORDER of the three is not.  Six permutations remain.
- *   - Which of the two u32s at 16/20 is which: 20 is PDS1 (above), so 16 is
- *     ui32TPU by elimination.  That is reasoning, not a measurement.
+ * SETTLED ON HARDWARE 2026-12-23 [VERIFICADO]: byte 8 is CDM_CTRL_STREAM_BASE.
  *
- * How the probe copes without knowing the order: see probe/pvrkick.c.  It puts
- * the SAME device address in all three 8-byte slots, pointing at one page that
- * is simultaneously a valid terminate-only CDM control stream, a readable
- * border-colour table and a writeable context-state area.  Whichever slot the
- * firmware reads as CDM_CTRL_STREAM_BASE, it gets a valid stream, and the other
- * two reads land on mapped memory instead of faulting.
+ *   Run on the SM-T220 with the stream address in exactly one slot at a time,
+ *   each case repeated and scored by the HWR Event Count in /proc/pvr/status:
+ *
+ *     slot  8 alone  -> kick completes, 0 HWR, repeatable (also --repeat=5)
+ *     slot  0 alone  -> "CDM (Control Stream), Reading from 0x0", +1 HWR
+ *     slot 24 alone  -> "CDM (Control Stream), Reading from 0x0", +1 HWR
+ *
+ *   The two failures are identical because in both of them byte 8 is zero and
+ *   the CDM fetches its stream from 0x0.  So they prove byte 8 and say nothing
+ *   about which of 0 and 24 is which.
+ *
+ * STILL NOT MEASURED [DERIVADO, not [VERIFICADO]]: which of byte 0 and byte 24
+ * is TPU_BORDER_COLOUR_TABLE and which is CDM_CONTEXT_STATE_BASE_ADDR.  The
+ * assignment below is an inference from three converging layouts, not a test:
+ *
+ *   - 1.11 (pvr_rogue_fwif_ddk111.h, the fork's working port): regs are
+ *     tpu_border_colour_table@0, tpu_yuv_csc_table@8, tpu@16,
+ *     cdm_ctrl_stream_base@24.
+ *   - 1.17 (Mesa upstream pvr_rogue_fwif.h) reduced to THIS core's features
+ *     (no CDM_USER_MODE_QUEUE, no BRN 49927, no COMPUTE_MORTON_CAPABLE, no
+ *     CLUSTER_GROUPING, no TPU_DM_GLOBAL_REGISTERS): tpu_border_colour_table@0,
+ *     cdm_ctrl_stream_base@8, cdm_context_state_base_addr@16, then a u32
+ *     cdm_resume_pds1 and a u32 pad.  Byte 8 agrees with the hardware result.
+ *   - TPU_BORDER_COLOUR_TABLE is the FIRST register in every DDK whose layout
+ *     is known (1.11 and 1.17 both put it at 0).
+ *
+ *   1.13 cannot be exactly 1.17's tail: that would put the PDS1 word at byte
+ *   24, and the vendor client demonstrably writes it at byte 20.  With byte 8
+ *   fixed by hardware and the border-colour table first in every known
+ *   version, byte 0 is taken to be TPU_BORDER_COLOUR_TABLE, which leaves byte
+ *   24 for CDM_CONTEXT_STATE_BASE_ADDR.
+ *
+ *   What would actually prove it: a compute shader doing a texture fetch that
+ *   samples the border colour, with a deliberately unmapped address in byte 0.
+ *   The TPU only dereferences the border-colour table on such a fetch, and the
+ *   context state base is only touched on a context switch, which is why a
+ *   terminate-only stream cannot tell them apart.  That needs the shader
+ *   toolchain, i.e. CLC.
  * ======================================================================== */
 
 /* The client command layout numbers, as a single source of truth.  These are
@@ -402,31 +425,46 @@ _Static_assert(sizeof(struct ddk113_fwif_static_computecontext_state) == 64,
 #define DDK113_FWIF_CMDTRANSFER_REGS_OFFSET 0U
 #define DDK113_FWIF_CMD_COMPUTE_SIZE 32U
 #define DDK113_FWIF_CMD_COMPUTE_REGS_OFFSET 0U
+/* Measured on the device, not derived: see the PART B comment above. */
+#define DDK113_FWIF_CMD_COMPUTE_CTRL_STREAM_OFFSET 8U
 
 /*
  * RGXFWIF_CMD_COMPUTE for 1.13 on a 22.87.104.18.
  *
- * Laid out by slot rather than by name, because the names of the three 8-byte
- * slots are not established (see above) and a wrong name is worse than no
- * name.  Use the ddk113_cdm_cmd_* helpers; do not assign to the slots by hand.
+ * byte 8 is named from a hardware result; bytes 0 and 24 are named from the
+ * converging-layout argument above and are still [DERIVADO].  The slot_ aliases
+ * are kept so an experiment can talk about "byte 24" without asserting what it
+ * is.  Use the ddk113_cdm_cmd_* helpers; do not assign to the slots by hand.
  */
 struct ddk113_fwif_cmd_compute {
-   uint64_t u64_slot0;        /* byte 0  : one of the three device addresses */
-   uint64_t u64_slot8;        /* byte 8  : one of the three device addresses */
+   /* byte 0: [DERIVADO] first register in 1.11 and 1.17 alike */
+   uint64_t tpu_border_colour_table;
+   /* byte 8: [VERIFICADO on a SM-T220] the only slot that completes a kick */
+   uint64_t cdm_ctrl_stream_base;
    uint32_t ui32TPU;          /* byte 16 : [ASSUMED] RGX_CR_TPU */
    uint32_t ui32CDMResumePDS1; /* byte 20 : [VERIFIED] CDM_CONTEXT_PDS1 shape */
-   uint64_t u64_slot24;       /* byte 24 : one of the three device addresses */
+   /* byte 24: [DERIVADO] the only named u64 left once 0 and 8 are taken */
+   uint64_t cdm_context_state_base_addr;
 };
+
+/* Byte-addressed aliases, for experiments that must not presume the names. */
+#define ddk113_cdm_slot0 tpu_border_colour_table
+#define ddk113_cdm_slot8 cdm_ctrl_stream_base
+#define ddk113_cdm_slot24 cdm_context_state_base_addr
 
 _Static_assert(sizeof(struct ddk113_fwif_cmd_compute)
                   == DDK113_FWIF_CMD_COMPUTE_SIZE,
                "RGXFWIF_CMD_COMPUTE must be exactly the 32 bytes the firmware "
                "and the vendor libsrv_um.so both report");
-_Static_assert(offsetof(struct ddk113_fwif_cmd_compute, u64_slot0)
+_Static_assert(offsetof(struct ddk113_fwif_cmd_compute, tpu_border_colour_table)
                   == DDK113_FWIF_CMD_COMPUTE_REGS_OFFSET,
                "the register block starts at byte 0: no leading CMDCOMMON");
 _Static_assert(offsetof(struct ddk113_fwif_cmd_compute, ui32CDMResumePDS1) == 20,
                "the vendor client writes the PDS1 word at byte 20");
+_Static_assert(offsetof(struct ddk113_fwif_cmd_compute, cdm_ctrl_stream_base)
+                  == DDK113_FWIF_CMD_COMPUTE_CTRL_STREAM_OFFSET,
+               "a SM-T220 completes a CDM kick only with the control stream "
+               "address at byte 8; 0 and 24 both fault at 0x0");
 
 /*
  * Fill a compute command for a kick whose only device address that really
@@ -434,26 +472,47 @@ _Static_assert(offsetof(struct ddk113_fwif_cmd_compute, ui32CDMResumePDS1) == 20
  * purpose; see the PART B comment.  dev_addr must be page aligned and the page
  * must be GPU readable and writeable.
  */
+/*
+ * The correct one, now that byte 8 is known: the control stream address goes in
+ * CDM_CTRL_STREAM_BASE and nowhere else.  The other two device addresses are
+ * left at zero, which is what the firmware gets from the static context state
+ * anyway, and neither is dereferenced by a stream that only terminates.
+ */
 static inline void
-ddk113_cdm_cmd_init_all_slots(struct ddk113_fwif_cmd_compute *cmd,
-                              uint64_t dev_addr)
+ddk113_cdm_cmd_init(struct ddk113_fwif_cmd_compute *cmd, uint64_t stream_addr)
 {
-   cmd->u64_slot0 = dev_addr;
-   cmd->u64_slot8 = dev_addr;
-   cmd->u64_slot24 = dev_addr;
+   cmd->tpu_border_colour_table = 0;
+   cmd->cdm_ctrl_stream_base = stream_addr;
+   cmd->cdm_context_state_base_addr = 0;
    cmd->ui32TPU = 0;
    cmd->ui32CDMResumePDS1 = 0;
 }
 
-/* Same, but only one slot gets the address; for narrowing the permutation down
- * one experiment at a time.  slot is 0, 8 or 24. */
+/*
+ * The shotgun: the same address in all three slots.  This is what was used
+ * before byte 8 was known, and it is kept only so the original experiment can
+ * be reproduced.  It cannot fault, but it also proves nothing about the order.
+ */
+static inline void
+ddk113_cdm_cmd_init_all_slots(struct ddk113_fwif_cmd_compute *cmd,
+                              uint64_t dev_addr)
+{
+   cmd->tpu_border_colour_table = dev_addr;
+   cmd->cdm_ctrl_stream_base = dev_addr;
+   cmd->cdm_context_state_base_addr = dev_addr;
+   cmd->ui32TPU = 0;
+   cmd->ui32CDMResumePDS1 = 0;
+}
+
+/* Only one slot gets the address.  slot is 0, 8 or 24.  On a SM-T220 only 8
+ * completes; 0 and 24 fault the CDM at 0x0 and cost one HWR each. */
 static inline void
 ddk113_cdm_cmd_init_one_slot(struct ddk113_fwif_cmd_compute *cmd,
                              uint64_t dev_addr, unsigned slot)
 {
-   cmd->u64_slot0 = slot == 0 ? dev_addr : 0;
-   cmd->u64_slot8 = slot == 8 ? dev_addr : 0;
-   cmd->u64_slot24 = slot == 24 ? dev_addr : 0;
+   cmd->tpu_border_colour_table = slot == 0 ? dev_addr : 0;
+   cmd->cdm_ctrl_stream_base = slot == 8 ? dev_addr : 0;
+   cmd->cdm_context_state_base_addr = slot == 24 ? dev_addr : 0;
    cmd->ui32TPU = 0;
    cmd->ui32CDMResumePDS1 = 0;
 }

@@ -60,6 +60,22 @@
 #define DDK113_MEMALLOCFLAG_CPU_UNCACHED (1U << 11)
 #define DDK113_MEMALLOCFLAG_CPU_CACHE_COHERENT (2U << 11)
 #define DDK113_MEMALLOCFLAG_CPU_CACHE_INCOHERENT (3U << 11)
+/*
+ * DANGER: CPU_CACHED is an OUTPUT of DevmemCPUCacheMode(), never an input.
+ * services/server/include/devicemem_server_utils.h:60 switches on
+ * PVRSRV_CPU_CACHE_MODE(flags) and has cases only for CPU_UNCACHED (1<<11),
+ * CPU_WRITE_COMBINE (0<<11), CPU_CACHE_INCOHERENT (3<<11) and
+ * CPU_CACHE_COHERENT (2<<11).  7<<11 hits the default and the allocation fails
+ * with PVRSRV_ERROR_UNSUPPORTED_CACHE_MODE after logging
+ *   "DevmemCPUCacheMode: Unknown CPU cache mode 0x00003800"
+ * which is exactly what a SM-T220 did on 2026-12-23 [VERIFICADO].
+ *
+ * To ask for cached CPU memory, pass CPU_CACHE_INCOHERENT: the kernel turns it
+ * into CPU_CACHED for you.  Do not pass CPU_CACHE_COHERENT on this platform
+ * either -- with no snooping in either direction it silently degrades to
+ * WRITE_COMBINE (same file, lines 74-90), so the memory would not be cached and
+ * a cache-flush test would prove nothing.
+ */
 #define DDK113_MEMALLOCFLAG_CPU_CACHED (7U << 11)
 #define DDK113_MEMALLOCFLAG_CPU_CACHE_MODE_MASK (7U << 11)
 

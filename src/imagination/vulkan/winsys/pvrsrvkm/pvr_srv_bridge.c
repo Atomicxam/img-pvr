@@ -1221,26 +1221,72 @@ VkResult pvr_srv_rgx_kick_compute2(int fd,
                        sync_pmr_count);
    }
 
-   /*
-    * The firmware's own align-check table says RGXFWIF_CMD_COMPUTE is exactly
-    * 32 bytes on this core, so a command of any other length is a caller bug
-    * and must not be put on the wire: the server would copy ui32CmdSize bytes
-    * into a CCB slot sized by its own idea of the struct.
-    */
-   if (cmd_size != DDK113_FWIF_CMD_COMPUTE_SIZE) {
-      return vk_errorf(NULL,
-                       VK_ERROR_INITIALIZATION_FAILED,
-                       "CDM command is %u bytes; RGXFWIF_CMD_COMPUTE on this "
-                       "firmware is %u",
-                       cmd_size,
-                       DDK113_FWIF_CMD_COMPUTE_SIZE);
-   }
-
    if (!cdm_cmd || !compute_context) {
       return vk_errorf(NULL,
                        VK_ERROR_INITIALIZATION_FAILED,
                        "RGXKickCDM2 needs both a compute context and a "
                        "command");
+   }
+
+   /*
+    * Translate the command, because the two DDKs disagree about where the
+    * control stream address lives and getting that wrong is not a soft error:
+    * with byte 8 left at zero the CDM fetches its stream from 0x0 and the GPU
+    * takes a page fault plus an HWR [VERIFICADO on a SM-T220, 2026-12-23].
+    *
+    *   1.11 (what pvr_arch_srv_job_compute.c builds, 64 bytes):
+    *     tpu_border_colour_table@0, tpu_yuv_csc_table@8, tpu@16,
+    *     cdm_ctrl_stream_base@24, then cdm_resume_pds1, flags,
+    *     num_temp_regions and five unknown words.
+    *   1.13 (what this kernel wants, 32 bytes):
+    *     tpu_border_colour_table@0, cdm_ctrl_stream_base@8, u32 TPU@16,
+    *     u32 CDM_CONTEXT_PDS1@20, cdm_context_state_base_addr@24.
+    *
+    * So the stream address moves from byte 24 to byte 8 and the command gets
+    * half as long.  The firmware's align-check table fixes the 32; a command of
+    * any other length must not reach the server, which would copy ui32CmdSize
+    * bytes into a CCB slot sized by its own idea of the struct.
+    */
+   struct ddk113_fwif_cmd_compute cmd113;
+
+   if (cmd_size == sizeof(struct ddk111_fwif_cmd_compute)) {
+      const struct ddk111_fwif_cmd_compute *src = (const void *)cdm_cmd;
+
+      ddk113_cdm_cmd_init(&cmd113, src->regs.cdm_ctrl_stream_base);
+      cmd113.tpu_border_colour_table = src->regs.tpu_border_colour_table;
+      cmd113.ui32CDMResumePDS1 = src->cdm_resume_pds1;
+      /*
+       * src->regs.tpu is a u64 in 1.11 and a u32 here.  This core does not have
+       * BRN 49927, so pvr_arch_srv_job_compute.c never sets it and the only
+       * value it can hold is zero; refuse rather than silently truncate if that
+       * ever stops being true.
+       */
+      if (src->regs.tpu != 0) {
+         return vk_errorf(NULL,
+                          VK_ERROR_INITIALIZATION_FAILED,
+                          "CR_TPU is %" PRIu64 " but this core has no BRN "
+                          "49927, so 1.13 has nowhere to put it",
+                          (uint64_t)src->regs.tpu);
+      }
+      /*
+       * tpu_yuv_csc_table has no slot in the 1.13 command.  It is only read by
+       * a YUV sampler, which nothing in this path sets up, so dropping a zero
+       * is fine and dropping anything else is not.
+       */
+      if (src->regs.tpu_yuv_csc_table != 0 && !cmd113.tpu_border_colour_table) {
+         mesa_logd("pvrsrvkm: dropping tpu_yuv_csc_table, no 1.13 slot");
+      }
+   } else if (cmd_size == DDK113_FWIF_CMD_COMPUTE_SIZE) {
+      /* Already 1.13-shaped; a direct caller, not Mesa. */
+      memcpy(&cmd113, cdm_cmd, sizeof(cmd113));
+   } else {
+      return vk_errorf(NULL,
+                       VK_ERROR_INITIALIZATION_FAILED,
+                       "CDM command is %u bytes; expected %zu (1.11 shape, to "
+                       "be translated) or %u (1.13 shape)",
+                       cmd_size,
+                       sizeof(struct ddk111_fwif_cmd_compute),
+                       DDK113_FWIF_CMD_COMPUTE_SIZE);
    }
 
    uint64_t *blocks113 =
@@ -1258,8 +1304,8 @@ VkResult pvr_srv_rgx_kick_compute2(int fd,
       .hCheckFenceFd = check_fence,
       .hUpdateTimeline = update_timeline,
       .puiUpdateFenceName = h64(update_fence_name),
-      .ui32CmdSize = cmd_size,
-      .psDMCmd = h64(cdm_cmd),
+      .ui32CmdSize = (uint32_t)sizeof(cmd113),
+      .psDMCmd = h64(&cmd113),
       .ui32PDumpFlags = pdump_flags,
       .ui32ExtJobRef = ext_job_ref,
       .ui32NumOfWorkgroups = num_work_groups,

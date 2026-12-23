@@ -169,6 +169,12 @@ static void usage(const char *argv0)
       "                   DM_GP): no stream, no shader, nothing that can fault\n"
       "  --kick=cdm       submit RGXCMP/RGXKickCDM2 with a CDM control stream\n"
       "                   that is a single CDMCTRL_STREAM_TERMINATE\n"
+      "  --all-slots      put the stream address in all three slots at once;\n"
+      "                   the pre-2026-12-23 behaviour, kept to reproduce it\n"
+      "  --hwr-settle-ms=N  how long to let a fault be accounted for before\n"
+      "                   reading the HWR count back, default 50\n"
+      "  --ignore-hwr     report the UFO result even if the HWR count rose;\n"
+      "                   for deliberately faulting experiments\n"
       "  --cdm-slot=N     put the stream address in only slot N (0, 8 or 24) of\n"
       "                   RGXFWIF_CMD_COMPUTE instead of all three; use this to\n"
       "                   work out which slot is CDM_CTRL_STREAM_BASE\n"
@@ -328,7 +334,7 @@ static bool kick_sync(struct kick_state *s, const struct pvr_probe_opts *o,
 
 /* RGXKickCDM2 with a terminate-only control stream. */
 static bool kick_cdm(struct kick_state *s, const struct pvr_probe_opts *o,
-                     uint32_t update_value, int cdm_slot)
+                     uint32_t update_value, int cdm_slot, bool all_slots)
 {
    struct ddk113_fwif_cmd_compute cmd;
    uint64_t block = s->sync_handle;
@@ -336,10 +342,12 @@ static bool kick_cdm(struct kick_state *s, const struct pvr_probe_opts *o,
    uint32_t value = update_value;
    char name[PVR_SYNC_NAME_LENGTH] = "pvrkick-cdm";
 
-   if (cdm_slot < 0)
+   if (all_slots)
       ddk113_cdm_cmd_init_all_slots(&cmd, s->stream_dev_addr);
-   else
+   else if (cdm_slot >= 0)
       ddk113_cdm_cmd_init_one_slot(&cmd, s->stream_dev_addr, (unsigned)cdm_slot);
+   else
+      ddk113_cdm_cmd_init(&cmd, s->stream_dev_addr);
 
    struct ddk113_in_rgxkickcdm2 in = {
       .hComputeContext = s->compute_ctx,
@@ -364,12 +372,16 @@ static bool kick_cdm(struct kick_state *s, const struct pvr_probe_opts *o,
    printf("    control stream   device VA %#" PRIx64
           ", first dword 0x%08" PRIx32 " (CDMCTRL_STREAM_TERMINATE)\n",
           s->stream_dev_addr, DDK113_CDMCTRL_STREAM_TERMINATE);
-   if (cdm_slot < 0)
+   if (all_slots)
       printf("    command slots    all three 8-byte slots (0, 8, 24) hold that "
-             "address\n");
-   else
+             "address (reproducing the old experiment)\n");
+   else if (cdm_slot >= 0)
       printf("    command slots    only slot %d holds that address; the other "
-             "two are zero\n", cdm_slot);
+             "two are zero%s\n", cdm_slot,
+             cdm_slot == 8 ? "" : "   *** EXPECTED TO FAULT ***");
+   else
+      printf("    command slots    cdm_ctrl_stream_base (byte 8) only; the "
+             "other two are zero\n");
    printf("    update           sync prim block %#" PRIx64
           " offset %u -> 0x%08" PRIx32 "\n", block, offset, value);
    printf("    cache op seq     %" PRIu32 "\n", s->cache_op_seq_num);
@@ -395,6 +407,66 @@ static bool kick_cdm(struct kick_state *s, const struct pvr_probe_opts *o,
  * GPU uncached, so there is nothing to invalidate; a plain volatile read sees
  * the firmware's store.  Returns true if it reached the expected value.
  */
+/*
+ * The HWR counter.  This is the only honest completion test.
+ *
+ * A client UFO update is performed by the firmware's recovery path as well as
+ * by normal retirement: on a SM-T220, a CDM control-stream page fault still
+ * ends with the sync prim holding the expected value [VERIFICADO 2026-12-23].
+ * So "the sync prim changed" does NOT mean "the work ran".  What distinguishes
+ * them is RGXFWIF_HWRINFOBUF: pvr_debug.c:1063 prints the sum of
+ * aui32HwrDmLockedUpCount over every DM as "HWR Event Count".  A clean kick
+ * leaves it alone; a faulted one bumps it by one.
+ */
+#define PVRKICK_STATUS_PATH "/proc/pvr/status"
+
+static bool read_hwr_count(uint32_t *out, const char **why)
+{
+   FILE *f = fopen(PVRKICK_STATUS_PATH, "re");
+   char line[256];
+
+   if (!f) {
+      *why = strerror(errno);
+      return false;
+   }
+   while (fgets(line, sizeof(line), f)) {
+      unsigned long v;
+      if (sscanf(line, "HWR Event Count: %lu", &v) == 1) {
+         fclose(f);
+         *out = (uint32_t)v;
+         return true;
+      }
+   }
+   fclose(f);
+   *why = "no \"HWR Event Count:\" line";
+   return false;
+}
+
+/*
+ * Read it again after giving the firmware time to notice a fault.  The UFO
+ * update can land before the HWR is accounted for, so sampling immediately
+ * after the sync prim changes can miss the very event we are looking for.
+ */
+static bool hwr_settled(uint32_t before, unsigned settle_ms, bool *rose)
+{
+   const char *why = "";
+   uint32_t after = 0;
+   struct timespec ts = {
+      .tv_sec = settle_ms / 1000,
+      .tv_nsec = (long)(settle_ms % 1000) * 1000000L,
+   };
+
+   nanosleep(&ts, NULL);
+   if (!read_hwr_count(&after, &why)) {
+      printf("    HWR count       unreadable after the kick (%s)\n", why);
+      return false;
+   }
+   *rose = after > before;
+   printf("    HWR count       %" PRIu32 " -> %" PRIu32 "%s\n", before, after,
+          *rose ? "   *** THE GPU FAULTED ***" : "   (unchanged)");
+   return true;
+}
+
 static bool wait_for_update(struct kick_state *s, uint32_t expect,
                             unsigned timeout_ms)
 {
@@ -415,7 +487,11 @@ static bool wait_for_update(struct kick_state *s, uint32_t expect,
          printf("    sync prim became 0x%08" PRIx32 " after %" PRIu64
                 " polls, %" PRIu64 " ms\n", seen, polls,
                 timeout_ms - (deadline - now_ms()));
-         printf("    THE FIRMWARE EXECUTED THE COMMAND.\n");
+         /*
+          * Deliberately NOT "the firmware executed the command": a fault
+          * reaches here too, because the recovery path performs the UFO update
+          * as well.  The verdict is step 12b, against the HWR counter.
+          */
          return true;
       }
       if (seen != 0) {
@@ -449,6 +525,9 @@ int main(int argc, char **argv)
    unsigned repeat = 1;
    int cdm_slot = -1;
    bool cached_stream = false;
+   bool all_slots = false;
+   bool ignore_hwr = false;
+   unsigned hwr_settle_ms = 50;
    const char *want_heap_name = NULL;
    int rc = 1;
 
@@ -464,6 +543,12 @@ int main(int argc, char **argv)
          o.verbose = true;
       else if (!strcmp(a, "--cached-stream"))
          cached_stream = true;
+      else if (!strcmp(a, "--all-slots"))
+         all_slots = true;
+      else if (!strncmp(a, "--hwr-settle-ms=", 16))
+         hwr_settle_ms = (unsigned)strtoul(a + 16, NULL, 10);
+      else if (!strcmp(a, "--ignore-hwr"))
+         ignore_hwr = true;
       else if (!strcmp(a, "--kick=sync"))
          kick = KICK_SYNC;
       else if (!strcmp(a, "--kick=cdm"))
@@ -496,6 +581,14 @@ int main(int argc, char **argv)
    }
    if (cdm_slot != -1 && cdm_slot != 0 && cdm_slot != 8 && cdm_slot != 24) {
       fprintf(stderr, "pvrkick: --cdm-slot must be 0, 8 or 24\n");
+      return 2;
+   }
+   if (all_slots && cdm_slot != -1) {
+      fprintf(stderr, "pvrkick: --all-slots and --cdm-slot are exclusive\n");
+      return 2;
+   }
+   if (hwr_settle_ms > 10000) {
+      fprintf(stderr, "pvrkick: --hwr-settle-ms must be <= 10000\n");
       return 2;
    }
    if (repeat < 1)
@@ -807,10 +900,19 @@ int main(int argc, char **argv)
          uint32_t flags = DDK113_MEMALLOCFLAGS_PROBE_BUFFER;
 
          if (cached_stream) {
+            /*
+             * NOT CPU_CACHED (7<<11): that is an output of
+             * DevmemCPUCacheMode(), not an input, and the allocation fails with
+             * "Unknown CPU cache mode 0x00003800" [VERIFICADO on a SM-T220].
+             * CPU_CACHE_INCOHERENT (3<<11) is the input the kernel turns into
+             * CPU_CACHED.  CPU_CACHE_COHERENT would degrade to WRITE_COMBINE
+             * here, since nothing snoops, and prove nothing.
+             */
             flags &= ~DDK113_MEMALLOCFLAG_CPU_CACHE_MODE_MASK;
-            flags |= DDK113_MEMALLOCFLAG_CPU_CACHED;
-            printf("    --cached-stream: CPU_CACHED, so the step 9 flush is "
-                   "what makes the stream visible to the GPU\n");
+            flags |= DDK113_MEMALLOCFLAG_CPU_CACHE_INCOHERENT;
+            printf("    --cached-stream: CPU_CACHE_INCOHERENT (the kernel maps "
+                   "it to CPU_CACHED), so the step 9 flush is what makes the "
+                   "stream visible to the GPU\n");
          }
 
          struct ddk113_in_physmemnewrambackedlockedpmr pin = {
@@ -1060,8 +1162,34 @@ int main(int argc, char **argv)
          printf("    sync prim before 0x%08" PRIx32 "\n", s.sync_map[0]);
       }
 
-      bool sent = kick == KICK_CDM ? kick_cdm(&s, &o, want, cdm_slot)
-                                   : kick_sync(&s, &o, want);
+      /*
+       * Sample the HWR counter BEFORE the kick.  Without this the UFO update
+       * alone would be taken as success, which on a SM-T220 it is not: a CDM
+       * control-stream fault still lands the update.
+       */
+      uint32_t hwr_before = 0;
+      bool hwr_usable = false;
+      if (!o.dry_run) {
+         const char *why = "";
+         hwr_usable = read_hwr_count(&hwr_before, &why);
+         if (hwr_usable) {
+            printf("    HWR count before %" PRIu32 "\n", hwr_before);
+         } else {
+            printf("    HWR count       unreadable (%s): %s\n", why,
+                   ignore_hwr ? "continuing, --ignore-hwr was given"
+                              : "completion cannot be proven");
+            if (!ignore_hwr) {
+               fprintf(stderr,
+                       "    refusing to kick without the only reliable "
+                       "completion test; mount /proc or pass --ignore-hwr\n");
+               goto teardown;
+            }
+         }
+      }
+
+      bool sent = kick == KICK_CDM
+                     ? kick_cdm(&s, &o, want, cdm_slot, all_slots)
+                     : kick_sync(&s, &o, want);
       if (o.dry_run) {
          rc = 0;
          break;
@@ -1073,8 +1201,42 @@ int main(int argc, char **argv)
 
       if (!step_gate(&o, 12, "wait for the firmware to update the sync prim"))
          break;
-      if (!wait_for_update(&s, want, timeout_ms))
+      bool updated = wait_for_update(&s, want, timeout_ms);
+
+      /* ------------------------------------------------------ step 12b */
+      if (!step_gate(&o, 12, "re-read the HWR count: did the GPU fault?"))
+         break;
+      bool faulted = false;
+      if (hwr_usable) {
+         bool rose = false;
+         if (!hwr_settled(hwr_before, hwr_settle_ms, &rose)) {
+            printf("    the HWR count became unreadable; treating the result "
+                   "as unproven\n");
+            faulted = !ignore_hwr;
+         } else if (rose) {
+            faulted = true;
+            printf("\n    THE GPU FAULTED.  The sync prim %s, but that is the\n"
+                   "    firmware's recovery path performing the UFO update, not\n"
+                   "    the command running.  Read dmesg for the faulting unit\n"
+                   "    and address.\n",
+                   updated ? "still reached the expected value" : "did not land");
+         }
+      }
+
+      if (!updated) {
          goto teardown;
+      }
+      if (faulted && !ignore_hwr) {
+         rc = 1;
+         goto teardown;
+      }
+      if (faulted) {
+         printf("    --ignore-hwr: reporting success despite the fault, as "
+                "asked\n");
+      } else {
+         printf("    THE FIRMWARE EXECUTED THE COMMAND: sync prim updated and "
+                "the HWR count did not move.\n");
+      }
       rc = 0;
    }
 

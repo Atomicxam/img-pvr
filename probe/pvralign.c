@@ -214,31 +214,46 @@ int main(int argc, char **argv)
                    "  was never filled in.  Treat the dmesg values as unavailable.\n",
                    PVRALIGN_SENTINEL);
          } else {
-            printf("\n  Unexpected: PVRSRV_OK while 8 slots were sentinels.  The\n"
-                   "  firmware would have to agree that sizeof(RGXFWIF_CMDTA) is\n"
-                   "  0x%08x, which is impossible.  Most likely the firmware never\n"
-                   "  filled the UM half, in which case the comparison ran against\n"
-                   "  zeros and the count check passed by accident.  Re-run with\n"
-                   "  --all-sentinel and check dmesg before believing anything.\n",
-                   PVRALIGN_SENTINEL);
+            /*
+             * Since 2026-12-23 the table is complete, so this is the PASS path:
+             * a SM-T220 running 1.13.5776728 answers PVRSRV_OK with an empty
+             * dmesg [VERIFICADO].  The control is --all-sentinel, which must
+             * then report 43 mismatches.
+             */
+            printf("\n  PVRSRV_OK: the firmware agrees with all %u entries.\n"
+                   "  This is the expected result and the layout this binary was\n"
+                   "  built with is this firmware's layout.  dmesg should contain\n"
+                   "  no ALIGN_CHECKS_INIT line at all.\n"
+                   "\n"
+                   "  Control, to prove the check is live rather than vacuous:\n"
+                   "    %s --all-sentinel        (expect 43 mismatch lines)\n",
+                   DDK113_ALIGN_CHECKS_UM_COUNT, argv[0]);
          }
          break;
       default:
-         printf("\n  A non-zero eError is the expected outcome: sentinels are meant\n"
-                "  to mismatch.  Now read the firmware's numbers out of dmesg.\n");
+         if (all_sentinel) {
+            printf("\n  A non-zero eError is the expected outcome for\n"
+                   "  --all-sentinel: every slot is meant to mismatch.  Read the\n"
+                   "  firmware's numbers out of dmesg.\n");
+         } else {
+            printf("\n  FAILED: the firmware disagrees with an entry this binary\n"
+                   "  treats as known.  The layout compiled in is NOT this\n"
+                   "  firmware's.  Do not kick anything: read the dmesg line, which\n"
+                   "  names the index and gives both values, and re-derive the\n"
+                   "  table before using any of it.\n");
+         }
          break;
       }
 
       printf("\n  Next step, as root on the device:\n"
              "    dmesg | grep -E 'ALIGN_CHECKS_INIT|Mismatching sizes'\n"
              "\n"
-             "  Expect exactly %u lines of the form\n"
+             "  Expect exactly %u line(s) of the form\n"
              "    size/offset mismatch in RGXFW_ALIGN_CHECKS_INIT[i] between UM(u) and FW(f)\n"
-             "  one per sentinel slot, and NONE for the proven slots.  A mismatch\n"
-             "  on a proven slot means this array is not the array this firmware\n"
-             "  expects and every index below is meaningless -- stop and re-derive\n"
-             "  it before using any of it.\n",
-             all_sentinel ? DDK113_ALIGN_CHECKS_UM_COUNT : 8u);
+             "  A mismatch on an entry that is NOT a sentinel means this array is\n"
+             "  not the array this firmware expects and every index below is\n"
+             "  meaningless -- stop and re-derive it before using any of it.\n",
+             all_sentinel ? DDK113_ALIGN_CHECKS_UM_COUNT : 0u);
 
       printf("\n  Slots whose firmware value is being sought:\n");
       for (unsigned i = 0; i < DDK113_ALIGN_CHECKS_UM_COUNT; i++)
