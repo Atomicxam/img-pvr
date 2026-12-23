@@ -90,6 +90,39 @@
    DDK113_BRIDGE_RGXCMP_RGXDESTROYCOMPUTECONTEXT
 #define PVR_SRV_FN_RGXCMP_KICKCDM2 DDK113_BRIDGE_RGXCMP_RGXKICKCDM2
 
+/*
+ * RGXTA3D (free list + render context pair, fase 6) and RGXTQ (transfer
+ * context pair, fase 6).  Same trap as RGXCMP above, worse: almost every id
+ * moved.
+ *
+ *   id | 1.11 (RGXTA3D)            | 1.13 (RGXTA3D)
+ *   ---+---------------------------+-----------------------------
+ *    2 | RGXCreateRenderTarget     | RGXCreateZSBuffer
+ *    6 | RGXPopulateZSBuffer       | RGXCreateFreeList
+ *    8 | RGXDestroyFreeList        | RGXCreateRenderContext
+ *   10 | RGXCreateRenderContext    | RGXSetRenderContextPriority
+ *   12 | RGXKickTA3D               | RGXKickTA3D2
+ *
+ * A 1.11 CreateFreeList (id 8) would hit 1.13's CreateRenderContext; a 1.11
+ * CreateRenderContext (id 10) would hit 1.13's SetRenderContextPriority.  Both
+ * silently "succeed" instead of failing.  RGXTQ moved by less (ids 0 and 1
+ * agree; RGXSubmitTransfer2 is 4 in 1.11 and 3 in 1.13) but is just as
+ * dangerous for the same reason, so it gets the same treatment: every
+ * function used below comes from DDK113_BRIDGE_*, never from the 1.11 header,
+ * and anything not listed here (HWRTDataSet, ZSBuffer, the TA3D/transfer
+ * kicks, SetPriority/SetProperty) stays behind PVR_SRV_UNPORTED().
+ */
+#define PVR_SRV_FN_RGXTA3D_CREATEFREELIST DDK113_BRIDGE_RGXTA3D_RGXCREATEFREELIST
+#define PVR_SRV_FN_RGXTA3D_DESTROYFREELIST DDK113_BRIDGE_RGXTA3D_RGXDESTROYFREELIST
+#define PVR_SRV_FN_RGXTA3D_CREATERENDERCONTEXT \
+   DDK113_BRIDGE_RGXTA3D_RGXCREATERENDERCONTEXT
+#define PVR_SRV_FN_RGXTA3D_DESTROYRENDERCONTEXT \
+   DDK113_BRIDGE_RGXTA3D_RGXDESTROYRENDERCONTEXT
+#define PVR_SRV_FN_RGXTQ_CREATETRANSFERCONTEXT \
+   DDK113_BRIDGE_RGXTQ_RGXCREATETRANSFERCONTEXT
+#define PVR_SRV_FN_RGXTQ_DESTROYTRANSFERCONTEXT \
+   DDK113_BRIDGE_RGXTQ_RGXDESTROYTRANSFERCONTEXT
+
 #define PVR_SRV_FN_SRVCORE_CONNECT DDK113_BRIDGE_SRVCORE_CONNECT
 #define PVR_SRV_FN_SRVCORE_DISCONNECT DDK113_BRIDGE_SRVCORE_DISCONNECT
 #define PVR_SRV_FN_SYNC_ALLOCSYNCPRIMITIVEBLOCK \
@@ -251,9 +284,13 @@ typedef struct ddk111_out_physmemexportdmabuf pvr_srv_out_physmemexportdmabuf;
 #endif
 
 /*
- * Jobs (RGXTQ 128, RGXCMP 129, RGXTA3D 130) are still 1.11-only in this fork.
- * Under 1.13 every entry point that would submit one returns this instead of
- * putting a 1.11 command number on the wire.
+ * Jobs (RGXTQ 128, RGXCMP 129, RGXTA3D 130) are still mostly 1.11-only in
+ * this fork.  As of fase 6, RGXCMP's compute context pair + kick, RGXTA3D's
+ * free-list + render-context pair and RGXTQ's transfer-context pair are
+ * ported to 1.13 (see the PVR_SRV_FN_* aliases above); everything else in
+ * those groups -- both kicks that submit real GPU work (RGXKickTA3D2,
+ * RGXSubmitTransfer2) and HWRTDataSet/ZSBuffer -- still returns this instead
+ * of putting a possibly-colliding command number on the wire.
  */
 #define PVR_SRV_UNPORTED(what)                                       \
    vk_errorf(NULL,                                                   \

@@ -787,6 +787,18 @@ VkResult pvr_srv_physmem_export_dmabuf(int fd, void *pmr, int *const fd_out)
 
 /* 1.11 has no transfer context flags or robustness address, and does not hand back the
  * client and USC PMRs. */
+/* 1.13's CreateTransferContext has no robustness-address field (checked
+ * against pvr_srv_bridge_ddk113.h, generated from the kernel's
+ * rgxtq_bridge.h): the payload is priority, framework cmd, priv data, the
+ * packed CCB size and context flags, full stop.  robustness_address is
+ * accepted by this function (Mesa always passes one) and silently dropped
+ * for 1.13, same as 1.11 already drops it today -- it was never wired on
+ * either side of this fork. [SUPUESTO] no evidence either way that 1.13's
+ * transfer queue actually supports a robustness address at all; if it did,
+ * it would need a different field that this struct does not have.
+ *
+ * Unlike 1.11, 1.13's out payload does hand back hCLIPMRMem/hUSCPMRMem, so
+ * cli_pmr_out/usc_pmr_out are real here instead of always NULL. */
 VkResult pvr_srv_rgx_create_transfer_context(int fd,
                                              uint32_t priority,
                                              uint32_t reset_framework_cmd_size,
@@ -799,10 +811,42 @@ VkResult pvr_srv_rgx_create_transfer_context(int fd,
                                              void **const usc_pmr_out,
                                              void **const transfer_context_out)
 {
-#if PVR_SRV_DDK_VERSION != 111
-   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
-   return PVR_SRV_UNPORTED("RGXTQ CreateTransferContext");
-#endif
+#if PVR_SRV_DDK_VERSION == 113
+   (void)robustness_address;
+
+   struct ddk113_in_rgxcreatetransfercontext in = {
+      .ui32Priority = priority,
+      .ui32FrameworkCmdize = RF_CMD_SIZE(reset_framework_cmd_size),
+      .psFrameworkCmd = RF_CMD(reset_framework_cmd_size, reset_framework_cmd),
+      .hPrivData = h64(priv_data),
+      .ui32PackedCCBSizeU8888 = ddk111_ccb_sizes(packed_ccb_size_u8888, 2),
+      .ui32ContextFlags = context_flags,
+   };
+   struct ddk113_out_rgxcreatetransfercontext out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_RGXTQ,
+                     PVR_SRV_FN_RGXTQ_CREATETRANSFERCONTEXT,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
+      return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
+                           "PVR_SRV_BRIDGE_RGXTQ_RGXCREATETRANSFERCONTEXT",
+                           out);
+   }
+
+   if (cli_pmr_out)
+      *cli_pmr_out = h_ptr(out.hCLIPMRMem);
+
+   if (usc_pmr_out)
+      *usc_pmr_out = h_ptr(out.hUSCPMRMem);
+
+   *transfer_context_out = h_ptr(out.hTransferContext);
+
+   return VK_SUCCESS;
+#else
    struct ddk111_in_rgxcreatetransfercontext in = {
       .ui32Priority = priority,
       .ui32FrameworkCmdize = RF_CMD_SIZE(reset_framework_cmd_size),
@@ -834,15 +878,31 @@ VkResult pvr_srv_rgx_create_transfer_context(int fd,
    *transfer_context_out = h_ptr(out.hTransferContext);
 
    return VK_SUCCESS;
+#endif
 }
 
 void pvr_srv_rgx_destroy_transfer_context(int fd, void *transfer_context)
 {
-#if PVR_SRV_DDK_VERSION != 111
-   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
-   PVR_SRV_UNPORTED("RGXTQ DestroyTransferContext");
+#if PVR_SRV_DDK_VERSION == 113
+   struct ddk113_in_rgxdestroytransfercontext in = {
+      .hTransferContext = h64(transfer_context),
+   };
+   struct ddk113_out_rgxdestroytransfercontext out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result = CALL_DESTROY(fd,
+                     PVR_SRV_BRIDGE_RGXTQ,
+                     PVR_SRV_FN_RGXTQ_DESTROYTRANSFERCONTEXT,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
+      vk_bridge_err(VK_ERROR_UNKNOWN,
+                    "PVR_SRV_BRIDGE_RGXTQ_RGXDESTROYTRANSFERCONTEXT",
+                    out);
+   }
    return;
-#endif
+#else
    struct ddk111_in_rgxdestroytransfercontext in = {
       .hTransferContext = h64(transfer_context),
    };
@@ -860,6 +920,7 @@ void pvr_srv_rgx_destroy_transfer_context(int fd, void *transfer_context)
                     "PVR_SRV_BRIDGE_RGXTQ_RGXDESTROYTRANSFERCONTEXT",
                     out);
    }
+#endif
 }
 
 /* 1.11 takes client fences per prepare too (none here) and a cache-op sequence number. */
@@ -1597,7 +1658,10 @@ void pvr_srv_rgx_destroy_hwrt_dataset(int fd, void *hwrt_dataset)
    free(data);
 }
 
-/* 1.11 has no memory context private data argument here. */
+/* 1.13 adds hMemCtxPrivData up front -- the free list's own memory context,
+ * which 1.11 did not pass on this call at all. Field order/names otherwise
+ * match 1.11 one for one (just without the doubled "ui32ui32" prefix 1.11
+ * uses); proven against the kernel in probe/abi_check_ddk113.c. */
 VkResult pvr_srv_rgx_create_free_list(int fd,
                                       void *mem_ctx_priv_data,
                                       uint32_t max_free_list_pages,
@@ -1611,10 +1675,38 @@ VkResult pvr_srv_rgx_create_free_list(int fd,
                                       uint64_t pmr_offset,
                                       void **const cleanup_cookie_out)
 {
-#if PVR_SRV_DDK_VERSION != 111
-   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
-   return PVR_SRV_UNPORTED("RGXTA3D CreateFreeList");
-#endif
+#if PVR_SRV_DDK_VERSION == 113
+   struct ddk113_in_rgxcreatefreelist in = {
+      .hMemCtxPrivData = h64(mem_ctx_priv_data),
+      .ui32MaxFLPages = max_free_list_pages,
+      .ui32InitFLPages = init_free_list_pages,
+      .ui32GrowFLPages = grow_free_list_pages,
+      .ui32GrowParamThreshold = grow_param_threshold,
+      .hsGlobalFreeList = h64(global_free_list),
+      .bbFreeListCheck = free_list_check,
+      .spsFreeListDevVAddr = free_list_dev_addr.addr,
+      .hsFreeListPMR = h64(free_list_pmr),
+      .uiPMROffset = pmr_offset,
+   };
+   struct ddk113_out_rgxcreatefreelist out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_RGXTA3D,
+                     PVR_SRV_FN_RGXTA3D_CREATEFREELIST,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
+      return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
+                           "PVR_SRV_BRIDGE_RGXTA3D_RGXCREATEFREELIST",
+                           out);
+   }
+
+   *cleanup_cookie_out = h_ptr(out.hCleanupCookie);
+
+   return VK_SUCCESS;
+#else
    struct ddk111_in_rgxcreatefreelist in = {
       .ui32ui32MaxFLPages = max_free_list_pages,
       .ui32ui32InitFLPages = init_free_list_pages,
@@ -1644,15 +1736,30 @@ VkResult pvr_srv_rgx_create_free_list(int fd,
    *cleanup_cookie_out = h_ptr(out.hCleanupCookie);
 
    return VK_SUCCESS;
+#endif
 }
 
 void pvr_srv_rgx_destroy_free_list(int fd, void *cleanup_cookie)
 {
-#if PVR_SRV_DDK_VERSION != 111
-   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
-   PVR_SRV_UNPORTED("RGXTA3D DestroyFreeList");
+#if PVR_SRV_DDK_VERSION == 113
+   struct ddk113_in_rgxdestroyfreelist in = { .hCleanupCookie = h64(cleanup_cookie) };
+   struct ddk113_out_rgxdestroyfreelist out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result = CALL_DESTROY(fd,
+                             PVR_SRV_BRIDGE_RGXTA3D,
+                             PVR_SRV_FN_RGXTA3D_DESTROYFREELIST,
+                             &in,
+                             &out);
+
+   if (result || out.eError != PVR_SRV_OK) {
+      vk_bridge_err(VK_ERROR_UNKNOWN,
+                    "PVR_SRV_BRIDGE_RGXTA3D_RGXDESTROYFREELIST",
+                    out);
+   }
    return;
-#endif
+#else
    struct ddk111_in_rgxdestroyfreelist in = { .hCleanupCookie = h64(cleanup_cookie) };
    struct ddk111_out_rgxdestroyfreelist out = {
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
@@ -1669,11 +1776,25 @@ void pvr_srv_rgx_destroy_free_list(int fd, void *cleanup_cookie)
                     "PVR_SRV_BRIDGE_RGXTA3D_RGXDESTROYFREELIST",
                     out);
    }
+#endif
 }
 
 /* The caller passes Mesa's 1.17 static render state, which carries the TA context switch
  * registers; 1.11 takes those on their own (pRegs) and a static state with the robustness
- * address and the two deadlines. 1.11 has no call stack depth or context flags. */
+ * address and the two deadlines. 1.11 has no call stack depth or context flags.
+ *
+ * 1.13's RGXCreateRenderContext payload has no separate ctx-switch-regs field at
+ * all: the TA registers travel inside the static render context state itself,
+ * one copy (184 bytes, not per-core-array like Mesa's), matching
+ * fw-api/pvr_rogue_fwif_ddk113.h ddk113_fwif_static_rendercontext_state, which
+ * probe/abi_check_fwif113.c proves field-by-field and size-for-size against
+ * the kernel's RGXFWIF_STATIC_RENDERCONTEXT_STATE and
+ * RGXFWIF_TAREGISTERS_CSWITCH. call_stack_depth has no 1.13 field either (same
+ * as 1.11 -- it is implied by the VDM call stack address). ui32MaxTADeadlineMS/
+ * ui32Max3DDeadlineMS are passed straight from Mesa's UINT32_MAX-for-unlimited
+ * convention: [SUPUESTO] unlike 1.11 (measured: 0 means unlimited there, not
+ * UINT32_MAX), 1.13's own deadline fields have never been exercised, so there
+ * is no measurement yet to justify translating them the same way. */
 VkResult
 pvr_srv_rgx_create_render_context(int fd,
                                   uint32_t priority,
@@ -1691,10 +1812,74 @@ pvr_srv_rgx_create_render_context(int fd,
                                   uint32_t max_frag_deadline_ms,
                                   void **const render_context_out)
 {
-#if PVR_SRV_DDK_VERSION != 111
-   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
-   return PVR_SRV_UNPORTED("RGXTA3D CreateRenderContext");
-#endif
+#if PVR_SRV_DDK_VERSION == 113
+   (void)call_stack_depth;
+
+   const struct rogue_fwif_static_rendercontext_state *state117 =
+      (const void *)static_render_context_state;
+   const struct rogue_fwif_ta_regs_cswitch *regs117 = &state117->ctx_switch_geom_regs[0];
+   struct ddk113_fwif_static_rendercontext_state state = { 0 };
+
+   if (static_render_context_state_size != sizeof(*state117)) {
+      return vk_errorf(NULL, VK_ERROR_INITIALIZATION_FAILED,
+                       "static render context state is %u bytes, expected %zu",
+                       static_render_context_state_size, sizeof(*state117));
+   }
+
+   state.ctx_switch_regs.vdm_context_state_base_addr =
+      regs117->vdm_context_state_base_addr;
+   state.ctx_switch_regs.vdm_context_state_resume_addr =
+      regs117->vdm_context_state_resume_addr;
+   state.ctx_switch_regs.ta_context_state_base_addr =
+      regs117->ta_context_state_base_addr;
+   for (uint32_t i = 0; i < ARRAY_SIZE(state.ctx_switch_regs.ta_state); i++) {
+      state.ctx_switch_regs.ta_state[i].vdm_context_store_task0 =
+         regs117->ta_state[i].vdm_context_store_task0;
+      state.ctx_switch_regs.ta_state[i].vdm_context_store_task1 =
+         regs117->ta_state[i].vdm_context_store_task1;
+      state.ctx_switch_regs.ta_state[i].vdm_context_store_task2 =
+         regs117->ta_state[i].vdm_context_store_task2;
+      state.ctx_switch_regs.ta_state[i].vdm_context_resume_task0 =
+         regs117->ta_state[i].vdm_context_resume_task0;
+      state.ctx_switch_regs.ta_state[i].vdm_context_resume_task1 =
+         regs117->ta_state[i].vdm_context_resume_task1;
+      state.ctx_switch_regs.ta_state[i].vdm_context_resume_task2 =
+         regs117->ta_state[i].vdm_context_resume_task2;
+   }
+
+   struct ddk113_in_rgxcreaterendercontext in = {
+      .ui32Priority = priority,
+      .sVDMCallStackAddr = vdm_callstack_addr.addr,
+      .ui32FrameworkCmdSize = RF_CMD_SIZE(reset_framework_cmd_size),
+      .psFrameworkCmd = RF_CMD(reset_framework_cmd_size, reset_framework_cmd),
+      .hPrivData = h64(priv_data),
+      .ui32StaticRenderContextStateSize = sizeof(state),
+      .psStaticRenderContextState = h64(&state),
+      .ui32PackedCCBSizeU8888 = ddk111_ccb_sizes(packed_ccb_size, 2),
+      .ui32ContextFlags = context_flags,
+      .ui64RobustnessAddress = robustness_address,
+      .ui32MaxTADeadlineMS = max_geom_deadline_ms,
+      .ui32Max3DDeadlineMS = max_frag_deadline_ms,
+   };
+   struct ddk113_out_rgxcreaterendercontext out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_RGXTA3D,
+                     PVR_SRV_FN_RGXTA3D_CREATERENDERCONTEXT,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
+      return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
+                           "PVR_SRV_BRIDGE_RGXTA3D_RGXCREATERENDERCONTEXT",
+                           out);
+   }
+
+   *render_context_out = h_ptr(out.hRenderContext);
+
+   return VK_SUCCESS;
+#else
    const struct rogue_fwif_static_rendercontext_state *state117 =
       (const void *)static_render_context_state;
    const struct rogue_fwif_ta_regs_cswitch *regs117 = &state117->ctx_switch_geom_regs[0];
@@ -1756,15 +1941,29 @@ pvr_srv_rgx_create_render_context(int fd,
    *render_context_out = h_ptr(out.hRenderContext);
 
    return VK_SUCCESS;
+#endif
 }
 
 void pvr_srv_rgx_destroy_render_context(int fd, void *render_context)
 {
-#if PVR_SRV_DDK_VERSION != 111
-   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
-   PVR_SRV_UNPORTED("RGXTA3D DestroyRenderContext");
+#if PVR_SRV_DDK_VERSION == 113
+   struct ddk113_in_rgxdestroyrendercontext in = { .hCleanupCookie = h64(render_context) };
+   struct ddk113_out_rgxdestroyrendercontext out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result = CALL_DESTROY(fd,
+                     PVR_SRV_BRIDGE_RGXTA3D,
+                     PVR_SRV_FN_RGXTA3D_DESTROYRENDERCONTEXT,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
+      vk_bridge_err(VK_ERROR_UNKNOWN,
+                    "PVR_SRV_BRIDGE_RGXTA3D_RGXDESTROYRENDERCONTEXT",
+                    out);
+   }
    return;
-#endif
+#else
    struct ddk111_in_rgxdestroyrendercontext in = { .hCleanupCookie = h64(render_context) };
    struct ddk111_out_rgxdestroyrendercontext out = {
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
@@ -1780,6 +1979,7 @@ void pvr_srv_rgx_destroy_render_context(int fd, void *render_context)
                     "PVR_SRV_BRIDGE_RGXTA3D_RGXDESTROYRENDERCONTEXT",
                     out);
    }
+#endif
 }
 
 /* 1.11 names the depth and stencil buffers apart (the combined ZS buffer goes in as Z) and
