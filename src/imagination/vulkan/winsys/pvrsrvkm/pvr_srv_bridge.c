@@ -48,9 +48,11 @@
 #include <xf86drm.h>
 
 #include "fw-api/pvr_rogue_fwif_ddk111.h"
-#if PVR_SRV_DDK_VERSION == 113
+/* Unconditional on purpose.  Guarding this with PVR_SRV_DDK_VERSION == 113
+ * silently skipped it in the real meson build, where the macro is not defined
+ * on the command line and only gets its default from pvr_srv_bridge_sel.h
+ * further down.  The header is standalone (stddef/stdint only). */
 #include "fw-api/pvr_rogue_fwif_ddk113.h"
-#endif
 #include "fw-api/pvr_rogue_fwif_shared.h"
 #include "pvr_device_info.h"
 #include "pvr_macros.h"
