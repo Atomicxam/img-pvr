@@ -45,6 +45,11 @@ _Static_assert(sizeof(IMG_DEVMEM_SIZE_T) == 8, "IMG_DEVMEM_SIZE_T");
 _Static_assert(sizeof(IMG_DEVMEM_ALIGN_T) == 8, "IMG_DEVMEM_ALIGN_T");
 _Static_assert(sizeof(PVRSRV_MEMALLOCFLAGS_T) == 4, "PVRSRV_MEMALLOCFLAGS_T");
 
+/* Composite DDK types kept opaque, with the size baked in by the generator.
+ * Config-dependent, so they are asserted rather than trusted. */
+_Static_assert(sizeof(RGX_HWPERF_BVNC) == 160, "RGX_HWPERF_BVNC");
+_Static_assert(sizeof(RGX_HWPERF_CONFIG_CNTBLK) == 72, "RGX_HWPERF_CONFIG_CNTBLK");
+
 /* Group ids. */
 _Static_assert(DDK113_BRIDGE_GROUP_SRVCORE == PVRSRV_BRIDGE_SRVCORE, "grp srvcore");
 _Static_assert(DDK113_BRIDGE_GROUP_SYNC == PVRSRV_BRIDGE_SYNC, "grp sync");

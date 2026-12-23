@@ -59,12 +59,24 @@ FILES="$W/pvr_srv_bridge.c $W/pvr_srv_bo.c $W/pvr_srv.c $W/pvr_srv_sync.c
        $W/pvr_arch_srv_job_transfer.c"
 
 rc=0
-for v in 113 111; do
-   echo "### PVR_SRV_DDK_VERSION=$v ###"
+# "default" means no -D at all, which is what the real meson build does: the
+# version comes from pvr_srv_bridge_sel.h's own default.  Always forcing the
+# macro here once hid a live bug -- a header guarded by
+# PVR_SRV_DDK_VERSION == 113 was silently skipped in the real build, where the
+# macro is not yet defined at that point in the file.  Check the unforced path
+# first, and treat meson as the authority rather than this harness.
+for v in default 113 111; do
+   if [ "$v" = default ]; then
+      vflag=""
+      echo "### PVR_SRV_DDK_VERSION unset (the meson path) ###"
+   else
+      vflag="-DPVR_SRV_DDK_VERSION=$v"
+      echo "### PVR_SRV_DDK_VERSION=$v ###"
+   fi
    for f in $FILES; do
       # shellcheck disable=SC2086
       if out=$(${CC:-clang} -fsyntax-only -std=gnu11 -Wall $INC $DEF \
-                            -DPVR_SRV_DDK_VERSION=$v "$f" 2>&1) && [ -z "$out" ]; then
+                            $vflag "$f" 2>&1) && [ -z "$out" ]; then
          echo "  OK   $(basename "$f")"
       else
          echo "  FAIL $(basename "$f")"
