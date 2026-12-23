@@ -37,6 +37,7 @@
 #define DDK113_BRIDGE_GROUP_RGXCMP     129U
 #define DDK113_BRIDGE_GROUP_RGXTA3D    130U
 #define DDK113_BRIDGE_GROUP_RGXHWPERF  134U
+#define DDK113_BRIDGE_GROUP_RGXKICKSYNC 136U
 #define DDK113_BRIDGE_GROUP_RGXTQ2     138U
 
 /* ---- srvcore ---- */
@@ -1330,6 +1331,60 @@ struct ddk113_out_rgxctrlhwperfcounters {
 
 struct ddk113_out_rgxgethwperfbvncfeatureflags {
    uint8_t sBVNC[160]; /* RGX_HWPERF_BVNC */
+   uint32_t eError;
+} __attribute__((packed));
+
+/* ---- rgxkicksync ---- */
+#define DDK113_BRIDGE_RGXKICKSYNC_RGXCREATEKICKSYNCCONTEXT 0U
+#define DDK113_BRIDGE_RGXKICKSYNC_RGXDESTROYKICKSYNCCONTEXT 1U
+#define DDK113_BRIDGE_RGXKICKSYNC_RGXKICKSYNC2 2U
+#define DDK113_BRIDGE_RGXKICKSYNC_RGXSETKICKSYNCCONTEXTPROPERTY 3U
+
+struct ddk113_in_rgxcreatekicksynccontext {
+   uint64_t hPrivData;
+   uint32_t ui32PackedCCBSizeU88;
+   uint32_t ui32ContextFlags;
+} __attribute__((packed));
+
+struct ddk113_in_rgxdestroykicksynccontext {
+   uint64_t hKickSyncContext;
+} __attribute__((packed));
+
+struct ddk113_in_rgxkicksync2 {
+   uint64_t hKickSyncContext;
+   uint32_t ui32ClientCacheOpSeqNum;
+   uint32_t ui32ClientUpdateCount;
+   uint64_t phUpdateUFODevVarBlock; /* IMG_HANDLE* */
+   uint64_t pui32UpdateDevVarOffset; /* IMG_UINT32* */
+   uint64_t pui32UpdateValue; /* IMG_UINT32* */
+   int32_t hCheckFenceFD;
+   int32_t hTimelineFenceFD;
+   uint64_t puiUpdateFenceName; /* IMG_CHAR* */
+   uint32_t ui32ExtJobRef;
+} __attribute__((packed));
+
+struct ddk113_in_rgxsetkicksynccontextproperty {
+   uint64_t hKickSyncContext;
+   uint32_t ui32Property;
+   uint64_t ui64Input;
+} __attribute__((packed));
+
+struct ddk113_out_rgxcreatekicksynccontext {
+   uint64_t hKickSyncContext;
+   uint32_t eError;
+} __attribute__((packed));
+
+struct ddk113_out_rgxdestroykicksynccontext {
+   uint32_t eError;
+} __attribute__((packed));
+
+struct ddk113_out_rgxkicksync2 {
+   int32_t hUpdateFenceFD;
+   uint32_t eError;
+} __attribute__((packed));
+
+struct ddk113_out_rgxsetkicksynccontextproperty {
+   uint64_t ui64Output;
    uint32_t eError;
 } __attribute__((packed));
 

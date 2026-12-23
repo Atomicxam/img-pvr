@@ -32,6 +32,7 @@ GROUPS = [
     ("rgxcmp", 129),
     ("rgxta3d", 130),
     ("rgxhwperf", 134),
+    ("rgxkicksync", 136),
     ("rgxtq2", 138),
 ]
 
