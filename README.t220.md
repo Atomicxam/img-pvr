@@ -4,12 +4,12 @@ Work-in-progress fork of [JimVulkan/img-pvr](https://github.com/JimVulkan/img-pv
 
 **Goal:** run the open Mesa PowerVR Vulkan driver (later Zink for GL/GLES) on the PowerVR **GE8320** of the MediaTek MT6765 in the SM-T220, under **postmarketOS** (musl, Linux, not Android), on the stock Samsung 4.19.191 kernel whose GPU driver is **DDK 1.13.5776728**. BVNC reported by the kernel: `22.87.104.18` (same silicon as upstream img-pvr's test device, which runs DDK 1.11.5425693).
 
-## Status — nothing has been run on a device yet
+## Status — connection and memory work on the tablet; jobs do not run yet
 
 - [x] DDK 1.13 bridge described as the wire sees it and **proved** against the kernel sources: `tools/gen_bridge113.py` → `pvr_srv_bridge_ddk113.h` (121 command ids, 222 payloads), checked field by field by `probe/abi_check_ddk113.c` (1925 `_Static_assert`s). `make DDK=<tree> abi-check`.
 - [x] `PVRSRV_MEMALLOCFLAGS_T` for 1.13 (`pvr_srv_memflags_ddk113.h`), likewise asserted.
-- [x] `probe/pvrprobe`: enumerate render nodes, check the DRM driver name, one SRVCORE/CONNECT. Built static for aarch64/musl. **Not run on the tablet.**
-- [x] `probe/pvrmem`: thirteen-step MM walk (heaps → context → heap → PMR → reserve → GPU map → CPU mmap → teardown), `--step`/`--stop-after`. **Not run anywhere.**
+- [x] `probe/pvrprobe`: enumerate render nodes, check the DRM driver name, one SRVCORE/CONNECT. Built static for aarch64/musl. **Run on the tablet (2026-12-23, postmarketOS, 4.19.191): `PVRSRV_OK`, BVNC `22.87.104.18`.**
+- [x] `probe/pvrmem`: thirteen-step MM walk (heaps → context → heap → PMR → reserve → GPU map → CPU mmap → teardown), `--step`/`--stop-after`. **Run on the tablet: 10 heaps enumerated, all 13 steps pass on General, PDS, USC and General NON-4K, 40 repetitions, clean dmesg.** This proves mapping and CPU read-back only; the GPU has not touched that memory yet.
 - [x] winsys: connection, memory and sync selected between DDK 1.11 and 1.13 (`-DPVR_SRV_DDK_VERSION=`, default 113).
 - [ ] jobs (RGXTQ/RGXCMP/RGXTA3D). **Deliberately fail closed under 1.13** — see below. Nothing that submits work will run.
 - [ ] Linux WSI without gralloc (CPU copy to X11/Wayland), Zink.

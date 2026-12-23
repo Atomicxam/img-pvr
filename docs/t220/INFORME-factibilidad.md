@@ -55,7 +55,7 @@ La configuración Linux de Mesa no está intrínsecamente condicionada a glibc; 
 
 ## 4. Riesgo y plan por hitos
 
-Hasta validar el protocolo, limitarse a inspección y builds. No probar submit en tablet sin ventana de recuperación y autorización de Amaro. Bridge ABI errónea puede causar oops/watchdog; un hang RGX puede dejar la sesión inutilizable.
+Hasta validar el protocolo, limitarse a inspección y builds. No probar submit en tablet sin ventana de recuperación y autorización de su dueño. Bridge ABI errónea puede causar oops/watchdog; un hang RGX puede dejar la sesión inutilizable.
 
 1. **H0 — ABI de papel (2–5 días):** mapear cada bridge 1.11 alcanzado en init/PMR/heap/sync/query contra `generated/rogue/common_*_bridge.h` y `server_*_bridge.c` 1.13; anotar IDs, tamaños, offsets, flags y asserts. Resultado verificable: matriz completa sin tocar dispositivo.
 2. **H1 — build Linux/musl aarch64 (1–5 días):** configurar Mesa solo Vulkan PVR y dependencias Alpine; compilar ICD y `vulkaninfo`. Resultado: artefactos y carga del loader en entorno de build.
