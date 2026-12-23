@@ -1317,18 +1317,18 @@ VkResult pvr_srv_rgx_kick_compute2(int fd,
       cmd113.tpu_border_colour_table = src->regs.tpu_border_colour_table;
       cmd113.ui32CDMResumePDS1 = src->cdm_resume_pds1;
       /*
-       * src->regs.tpu is a u64 in 1.11 and a u32 here.  This core does not have
-       * BRN 49927, so pvr_arch_srv_job_compute.c never sets it and the only
-       * value it can hold is zero; refuse rather than silently truncate if that
-       * ever stops being true.
+       * src->regs.tpu is a u64 in 1.11 and a u32 here.  GE8320 does have BRN
+       * 49927 (common/device_info/ge8320.h), so Mesa always sends CR_TPU for
+       * it, from a single stream dword: it fits.  Refuse rather than truncate
+       * if that ever stops being true.
        */
-      if (src->regs.tpu != 0) {
+      if (src->regs.tpu > UINT32_MAX) {
          return vk_errorf(NULL,
                           VK_ERROR_INITIALIZATION_FAILED,
-                          "CR_TPU is %" PRIu64 " but this core has no BRN "
-                          "49927, so 1.13 has nowhere to put it",
+                          "CR_TPU 0x%" PRIx64 " does not fit the 1.13 command",
                           (uint64_t)src->regs.tpu);
       }
+      cmd113.ui32TPU = (uint32_t)src->regs.tpu;
       /*
        * tpu_yuv_csc_table has no slot in the 1.13 command.  It is only read by
        * a YUV sampler, which nothing in this path sets up, so dropping a zero
