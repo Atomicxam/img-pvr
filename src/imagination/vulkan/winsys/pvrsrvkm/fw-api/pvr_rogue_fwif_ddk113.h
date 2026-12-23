@@ -247,10 +247,10 @@ _Static_assert(sizeof(struct ddk113_fwif_static_computecontext_state) == 64,
 #define DDK113_ALIGN_V7 28U /* offsetof(RGXFWIF_SYSDATA, ui32HWPerfDropCount) */
 #define DDK113_ALIGN_V8 40U /* offsetof(RGXFWIF_SYSDATA, ui32LastDropOrdinal) */
 #define DDK113_ALIGN_V9 3576U /* offsetof(RGXFWIF_SYSDATA, ui32FWFaults) */
-#define DDK113_ALIGN_V10 3600U /* offsetof(RGXFWIF_SYSDATA, ui32HWRStateFlags) */
-#define DDK113_ALIGN_V11 24U /* sizeof(RGXFWIF_OSDATA) */
+#define DDK113_ALIGN_V10 3604U /* offsetof(RGXFWIF_SYSDATA, ui32HWRStateFlags) */
+#define DDK113_ALIGN_V11 576U /* sizeof(RGXFWIF_OSDATA) */
 #define DDK113_ALIGN_V12 8U /* offsetof(RGXFWIF_OSDATA, ui32HostSyncCheckMark) */
-#define DDK113_ALIGN_V13 12U /* offsetof(RGXFWIF_OSDATA, ui32KCCBCmdsExecuted) */
+#define DDK113_ALIGN_V13 560U /* offsetof(RGXFWIF_OSDATA, ui32KCCBCmdsExecuted) */
 #define DDK113_ALIGN_V14 2144U /* sizeof(RGXFWIF_HWRINFOBUF) */
 #define DDK113_ALIGN_V15 2064U /* offsetof(RGXFWIF_HWRINFOBUF, aui32HwrDmLockedUpCount) */
 #define DDK113_ALIGN_V16 2084U /* offsetof(RGXFWIF_HWRINFOBUF, aui32HwrDmOverranCount) */

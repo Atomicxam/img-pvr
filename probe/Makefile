@@ -62,9 +62,11 @@ DDK_CFG  ?= configs/rgxconfig_km_22.V.104.18.h
 DDK_INC = -I$(DDK)/include -I$(DDK)/include/public -I$(DDK)/include/rogue \
           -I$(DDK)/services/include -I$(DDK)/services/include/rogue -I$(DDK)/services/include/shared -I$(DDK)/services/shared/include -I$(DDK)/hwdefs/rogue -I$(DDK)/hwdefs/rogue/km \
           $(patsubst %,-I%,$(wildcard $(DDK)/generated/rogue/*_bridge))
-DDK_DEFS = -DSUPPORT_RGX=1 -DLINUX \
-           -DRGX_BVNC_CORE_KM_HEADER='"$(DDK_CORE)"' \
-           -DRGX_BNC_CONFIG_KM_HEADER='"$(DDK_CFG)"'
+# The header the kernel is really built with.  Without it the firmware structs
+# come out wrong (PVRSRV_STALLED_CCB_ACTION, SUPPORT_POWMON_COMPONENT), as
+# the firmware itself pointed out on 2026-12-23.
+DDK_CONFIG ?= $(DDK)/include/config_kernel_user_mt6765.h
+DDK_DEFS = -include $(DDK_CONFIG)
 
 abi-check:
 	@test -n "$(DDK)" || { echo "set DDK=<path to m1.13ED5776728>"; exit 2; }

@@ -59,7 +59,7 @@
  * RGX_CCB_SIZE_MIN/MAX_LOG2, so keep this small -- the CCB is firmware-shared
  * memory and this probe never writes a command into it.
  */
-#define PVRCOMPUTE_CCB_SIZE_LOG2 12U
+#define PVRCOMPUTE_CCB_SIZE_LOG2 13U
 #define PVRCOMPUTE_CCB_MAX_SIZE_LOG2 14U
 #define PVRCOMPUTE_PACKED_CCB_SIZE \
    ((PVRCOMPUTE_CCB_MAX_SIZE_LOG2 << 8) | PVRCOMPUTE_CCB_SIZE_LOG2)
