@@ -22,8 +22,13 @@
  */
 
 /*
- * XCLIPSE: this file is being adapted to Services DDK 1.13.5776728. Some request and response
- * structs still come from pvr_srv_bridge_ddk111.h and must be audited against 1.13 before use.
+ * Services DDK bridge for the pvrsrvkm winsys.  The connection, memory
+ * (heap enumeration, device-memory context, client heaps, PMRs, range
+ * reservation and mapping) and sync-primitive paths are selected between DDK
+ * 1.11.5425693 and 1.13.5776728 by pvr_srv_bridge_sel.h; for 1.13 the command
+ * numbers and payloads come from the generated, assert-proved
+ * pvr_srv_bridge_ddk113.h.  The job bridges (RGXTQ/RGXCMP/RGXTA3D) are still
+ * 1.11-only and refuse to run under 1.13 rather than emit a 1.11 command.
  * Handles and user pointers are 8 bytes on the wire whatever the client's
  * word size (the kernel is 64-bit), so arrays of handles or pointers are widened to uint64_t
  * before a call; that is what lets the same code run as an armv7 and an arm64 client. Where
@@ -49,6 +54,7 @@
 #include "pvr_srv.h"
 #include "pvr_srv_bridge.h"
 #include "pvr_srv_bridge_ddk111.h"
+#include "pvr_srv_bridge_sel.h"
 #include "pvr_types.h"
 #include "util/log.h"
 #include "util/macros.h"
@@ -218,17 +224,18 @@ VkResult pvr_srv_sw_sync_timeline_increment(int sw_timeline_fd,
 
 VkResult pvr_srv_connection_create(int fd, uint64_t *const bvnc_out)
 {
-   struct ddk111_in_connect in = {
-      .ui32Flags = PVR_SRV_FLAGS_CLIENT_64BIT_COMPAT,
-      .ui32ClientBuildOptions = RGX_BUILD_OPTIONS,
-      .ui32ClientDDKVersion = PVR_SRV_VERSION,
-      .ui32ClientDDKBuild = PVR_SRV_VERSION_BUILD,
+   pvr_srv_in_connect in = {
+      .ui32Flags = PVR_SRV_FLAGS_CLIENT_64BIT_COMPAT |
+                   PVR_SRV_FLAGS_NO_HWPERF_CLIENT_STREAM,
+      .ui32ClientBuildOptions = PVR_SRV_CLIENT_BUILD_OPTIONS,
+      .ui32ClientDDKVersion = PVR_SRV_DDK_VERSION_PACKED,
+      .ui32ClientDDKBuild = PVR_SRV_DDK_VERSION_BUILD,
    };
-   struct ddk111_out_connect out = { .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED };
+   pvr_srv_out_connect out = { .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED };
 
    int result = CALL(fd,
                      PVR_SRV_BRIDGE_SRVCORE,
-                     DDK111_BRIDGE_SRVCORE_CONNECT,
+                     PVR_SRV_FN_SRVCORE_CONNECT,
                      &in,
                      &out);
    if (result || out.eError != PVR_SRV_OK) {
@@ -244,12 +251,12 @@ VkResult pvr_srv_connection_create(int fd, uint64_t *const bvnc_out)
 
 void pvr_srv_connection_destroy(int fd)
 {
-   struct ddk111_in_disconnect in = { 0 };
-   struct ddk111_out_disconnect out = { .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED };
+   pvr_srv_in_disconnect in = { 0 };
+   pvr_srv_out_disconnect out = { .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED };
 
    int result = CALL(fd,
                      PVR_SRV_BRIDGE_SRVCORE,
-                     DDK111_BRIDGE_SRVCORE_DISCONNECT,
+                     PVR_SRV_FN_SRVCORE_DISCONNECT,
                      &in,
                      &out);
    if (result || out.eError != PVR_SRV_OK)
@@ -276,14 +283,14 @@ VkResult pvr_srv_alloc_sync_primitive_block(int fd,
                                             uint32_t *const size_out,
                                             uint32_t *const addr_out)
 {
-   struct ddk111_in_allocsyncprimitiveblock in = { 0 };
-   struct ddk111_out_allocsyncprimitiveblock out = {
+   pvr_srv_in_allocsyncprimitiveblock in = { 0 };
+   pvr_srv_out_allocsyncprimitiveblock out = {
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
    int result = CALL(fd,
                      PVR_SRV_BRIDGE_SYNC,
-                     DDK111_BRIDGE_SYNC_ALLOCSYNCPRIMITIVEBLOCK,
+                     PVR_SRV_FN_SYNC_ALLOCSYNCPRIMITIVEBLOCK,
                      &in,
                      &out);
    if (result || out.eError != PVR_SRV_OK) {
@@ -302,14 +309,14 @@ VkResult pvr_srv_alloc_sync_primitive_block(int fd,
 
 void pvr_srv_free_sync_primitive_block(int fd, void *handle)
 {
-   struct ddk111_in_freesyncprimitiveblock in = { .hSyncHandle = h64(handle) };
-   struct ddk111_out_freesyncprimitiveblock out = {
+   pvr_srv_in_freesyncprimitiveblock in = { .hSyncHandle = h64(handle) };
+   pvr_srv_out_freesyncprimitiveblock out = {
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
    int result = CALL(fd,
                      PVR_SRV_BRIDGE_SYNC,
-                     DDK111_BRIDGE_SYNC_FREESYNCPRIMITIVEBLOCK,
+                     PVR_SRV_FN_SYNC_FREESYNCPRIMITIVEBLOCK,
                      &in,
                      &out);
    if (result || out.eError != PVR_SRV_OK) {
@@ -322,15 +329,15 @@ void pvr_srv_free_sync_primitive_block(int fd, void *handle)
 VkResult
 pvr_srv_set_sync_primitive(int fd, void *handle, uint32_t index, uint32_t value)
 {
-   struct ddk111_in_syncprimset in = {
+   pvr_srv_in_syncprimset in = {
       .hSyncHandle = h64(handle),
       .ui32Index = index,
       .ui32Value = value,
    };
-   struct ddk111_out_syncprimset out = { .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED };
+   pvr_srv_out_syncprimset out = { .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED };
 
    int result =
-      CALL(fd, PVR_SRV_BRIDGE_SYNC, DDK111_BRIDGE_SYNC_SYNCPRIMSET, &in, &out);
+      CALL(fd, PVR_SRV_BRIDGE_SYNC, PVR_SRV_FN_SYNC_SYNCPRIMSET, &in, &out);
    if (result || out.eError != PVR_SRV_OK)
       return vk_bridge_err(VK_ERROR_UNKNOWN, "PVR_SRV_BRIDGE_SYNC_SYNCPRIMSET", out);
 
@@ -339,11 +346,11 @@ pvr_srv_set_sync_primitive(int fd, void *handle, uint32_t index, uint32_t value)
 
 VkResult pvr_srv_get_heap_count(int fd, uint32_t *const heap_count_out)
 {
-   struct ddk111_in_heapcfgheapcount in = { .ui32HeapConfigIndex = 0 };
-   struct ddk111_out_heapcfgheapcount out = { .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED };
+   pvr_srv_in_heapcfgheapcount in = { .ui32HeapConfigIndex = 0 };
+   pvr_srv_out_heapcfgheapcount out = { .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED };
 
    int result =
-      CALL(fd, PVR_SRV_BRIDGE_MM, DDK111_BRIDGE_MM_HEAPCFGHEAPCOUNT, &in, &out);
+      CALL(fd, PVR_SRV_BRIDGE_MM, PVR_SRV_FN_MM_HEAPCFGHEAPCOUNT, &in, &out);
    if (result || out.eError != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
                            "PVR_SRV_BRIDGE_MM_HEAPCFGHEAPCOUNT",
@@ -362,18 +369,18 @@ VkResult pvr_srv_int_heap_create(int fd,
                                  void *server_memctx,
                                  void **const server_heap_out)
 {
-   struct ddk111_in_devmemintheapcreate in = {
+   pvr_srv_in_devmemintheapcreate in = {
       .hDevmemCtx = h64(server_memctx),
       .sHeapBaseAddr = base_address.addr,
       .uiHeapLength = size,
       .ui32Log2DataPageSize = log2_page_size,
    };
-   struct ddk111_out_devmemintheapcreate out = {
+   pvr_srv_out_devmemintheapcreate out = {
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
    int result =
-      CALL(fd, PVR_SRV_BRIDGE_MM, DDK111_BRIDGE_MM_DEVMEMINTHEAPCREATE, &in, &out);
+      CALL(fd, PVR_SRV_BRIDGE_MM, PVR_SRV_FN_MM_DEVMEMINTHEAPCREATE, &in, &out);
    if (result || out.eError != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
                            "PVR_SRV_BRIDGE_MM_DEVMEMINTHEAPCREATE",
@@ -387,13 +394,13 @@ VkResult pvr_srv_int_heap_create(int fd,
 
 void pvr_srv_int_heap_destroy(int fd, void *server_heap)
 {
-   struct ddk111_in_devmemintheapdestroy in = { .hDevmemHeap = h64(server_heap) };
-   struct ddk111_out_devmemintheapdestroy out = {
+   pvr_srv_in_devmemintheapdestroy in = { .hDevmemHeap = h64(server_heap) };
+   pvr_srv_out_devmemintheapdestroy out = {
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
    int result =
-      CALL(fd, PVR_SRV_BRIDGE_MM, DDK111_BRIDGE_MM_DEVMEMINTHEAPDESTROY, &in, &out);
+      CALL(fd, PVR_SRV_BRIDGE_MM, PVR_SRV_FN_MM_DEVMEMINTHEAPDESTROY, &in, &out);
    if (result || out.eError != PVR_SRV_OK) {
       vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
                     "PVR_SRV_BRIDGE_MM_DEVMEMINTHEAPDESTROY",
@@ -415,19 +422,19 @@ VkResult pvr_srv_get_heap_details(int fd,
                                   uint32_t *const log2_page_size_out)
 {
    char name[PVR_SRV_DEVMEM_HEAPNAME_MAXLENGTH];
-   struct ddk111_in_heapcfgheapdetails in = {
+   pvr_srv_in_heapcfgheapdetails in = {
       .ui32HeapConfigIndex = 0,
       .ui32HeapIndex = heap_index,
       .ui32HeapNameBufSz = buffer_out ? buffer_size : sizeof(name),
       .puiHeapNameOut = h64(buffer_out ? buffer_out : name),
    };
-   struct ddk111_out_heapcfgheapdetails out = {
+   pvr_srv_out_heapcfgheapdetails out = {
       .puiHeapNameOut = in.puiHeapNameOut,
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
    int result =
-      CALL(fd, PVR_SRV_BRIDGE_MM, DDK111_BRIDGE_MM_HEAPCFGHEAPDETAILS, &in, &out);
+      CALL(fd, PVR_SRV_BRIDGE_MM, PVR_SRV_FN_MM_HEAPCFGHEAPDETAILS, &in, &out);
    if (result || out.eError != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
                            "PVR_SRV_BRIDGE_MM_HEAPCFGHEAPDETAILS",
@@ -443,11 +450,21 @@ VkResult pvr_srv_get_heap_details(int fd,
    if (size_out)
       *size_out = out.uiHeapLength;
 
-   /* 1.11 reserves nothing at the heap base, but Mesa places its static data (VDM sync and
-    * EOT programs, YUV CSC tables) in a carveout there. Every client heap is private to our
-    * memory context, so the first 64 KiB are simply claimed for it. */
-   if (reserved_size_out)
+   if (reserved_size_out) {
+#if PVR_SRV_HAVE_HEAP_RESERVED_REGION
+      /* 1.13 grew uiReservedRegionLength in this payload (which is also why
+       * the reply is 44 bytes, not 1.11's 40): the kernel already keeps a
+       * carveout at the heap base for Mesa's static data (VDM sync and EOT
+       * programs, YUV CSC tables), so take its size instead of assuming one.
+       * It can legitimately be 0 on heaps that have no reserved region. */
+      *reserved_size_out = out.uiReservedRegionLength;
+#else
+      /* 1.11 reserves nothing at the heap base, but Mesa places its static
+       * data there anyway.  Every client heap is private to our memory
+       * context, so the first 64 KiB are simply claimed for it. */
       *reserved_size_out = PVR_SRV_CARVEOUT_SIZE_GRANULARITY;
+#endif
+   }
 
    if (log2_page_size_out)
       *log2_page_size_out = out.ui32Log2DataPageSizeOut;
@@ -457,15 +474,15 @@ VkResult pvr_srv_get_heap_details(int fd,
 
 void pvr_srv_int_ctx_destroy(int fd, void *server_memctx)
 {
-   struct ddk111_in_devmemintctxdestroy in = {
+   pvr_srv_in_devmemintctxdestroy in = {
       .hDevmemServerContext = h64(server_memctx),
    };
-   struct ddk111_out_devmemintctxdestroy out = {
+   pvr_srv_out_devmemintctxdestroy out = {
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
    int result =
-      CALL(fd, PVR_SRV_BRIDGE_MM, DDK111_BRIDGE_MM_DEVMEMINTCTXDESTROY, &in, &out);
+      CALL(fd, PVR_SRV_BRIDGE_MM, PVR_SRV_FN_MM_DEVMEMINTCTXDESTROY, &in, &out);
    if (result || out.eError != PVR_SRV_OK) {
       vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
                     "PVR_SRV_BRIDGE_MM_DEVMEMINTCTXDESTROY",
@@ -477,13 +494,13 @@ VkResult pvr_srv_int_ctx_create(int fd,
                                 void **const server_memctx_out,
                                 void **const server_memctx_data_out)
 {
-   struct ddk111_in_devmemintctxcreate in = { .bbKernelMemoryCtx = false };
-   struct ddk111_out_devmemintctxcreate out = {
+   pvr_srv_in_devmemintctxcreate in = { .bbKernelMemoryCtx = false };
+   pvr_srv_out_devmemintctxcreate out = {
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
    int result =
-      CALL(fd, PVR_SRV_BRIDGE_MM, DDK111_BRIDGE_MM_DEVMEMINTCTXCREATE, &in, &out);
+      CALL(fd, PVR_SRV_BRIDGE_MM, PVR_SRV_FN_MM_DEVMEMINTCTXCREATE, &in, &out);
    if (result || out.eError != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
                            "PVR_SRV_BRIDGE_MM_DEVMEMINTCTXCREATE",
@@ -502,18 +519,18 @@ VkResult pvr_srv_int_reserve_addr(int fd,
                                   uint64_t size,
                                   void **const reservation_out)
 {
-   struct ddk111_in_devmemintreserverange in = {
+   pvr_srv_in_devmemintreserverange in = {
       .hDevmemServerHeap = h64(server_heap),
       .sAddress = addr.addr,
       .uiLength = size,
    };
-   struct ddk111_out_devmemintreserverange out = {
+   pvr_srv_out_devmemintreserverange out = {
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
    int result = CALL(fd,
                      PVR_SRV_BRIDGE_MM,
-                     DDK111_BRIDGE_MM_DEVMEMINTRESERVERANGE,
+                     PVR_SRV_FN_MM_DEVMEMINTRESERVERANGE,
                      &in,
                      &out);
    if (result || out.eError != PVR_SRV_OK) {
@@ -529,14 +546,14 @@ VkResult pvr_srv_int_reserve_addr(int fd,
 
 void pvr_srv_int_unreserve_addr(int fd, void *reservation)
 {
-   struct ddk111_in_devmemintunreserverange in = { .hReservation = h64(reservation) };
-   struct ddk111_out_devmemintunreserverange out = {
+   pvr_srv_in_devmemintunreserverange in = { .hReservation = h64(reservation) };
+   pvr_srv_out_devmemintunreserverange out = {
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
    int result = CALL(fd,
                      PVR_SRV_BRIDGE_MM,
-                     DDK111_BRIDGE_MM_DEVMEMINTUNRESERVERANGE,
+                     PVR_SRV_FN_MM_DEVMEMINTUNRESERVERANGE,
                      &in,
                      &out);
    if (result || out.eError != PVR_SRV_OK) {
@@ -561,7 +578,7 @@ VkResult pvr_srv_alloc_pmr(int fd,
       strnlen(annotation, DEVMEM_ANNOTATION_MAX_LEN - 1) + 1;
    uint32_t mapping_table = 0;
 
-   struct ddk111_in_physmemnewrambackedlockedpmr in = {
+   pvr_srv_in_physmemnewrambackedlockedpmr in = {
       .uiSize = size,
       .uiChunkSize = block_size,
       .ui32NumPhysChunks = phy_blocks,
@@ -572,14 +589,19 @@ VkResult pvr_srv_alloc_pmr(int fd,
       .ui32AnnotationLength = annotation_size,
       .puiAnnotation = h64(annotation),
       .ui32PID = pid,
+#if PVR_SRV_HAVE_PMR_PDUMP_FLAGS
+      /* New in 1.13.  Must be present: the server reads sizeof(its own
+       * struct) from the bridge buffer, not in_data_size. */
+      .ui32PDumpFlags = 0,
+#endif
    };
-   struct ddk111_out_physmemnewrambackedlockedpmr out = {
+   pvr_srv_out_physmemnewrambackedlockedpmr out = {
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
    int result = CALL(fd,
                      PVR_SRV_BRIDGE_MM,
-                     DDK111_BRIDGE_MM_PHYSMEMNEWRAMBACKEDLOCKEDPMR,
+                     PVR_SRV_FN_MM_PHYSMEMNEWRAMBACKEDLOCKEDPMR,
                      &in,
                      &out);
    if (result || out.eError != PVR_SRV_OK) {
@@ -595,13 +617,13 @@ VkResult pvr_srv_alloc_pmr(int fd,
 
 void pvr_srv_free_pmr(int fd, void *pmr)
 {
-   struct ddk111_in_pmrunrefunlockpmr in = { .hPMR = h64(pmr) };
-   struct ddk111_out_pmrunrefunlockpmr out = {
+   pvr_srv_in_pmrunrefunlockpmr in = { .hPMR = h64(pmr) };
+   pvr_srv_out_pmrunrefunlockpmr out = {
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
    int result =
-      CALL(fd, PVR_SRV_BRIDGE_MM, DDK111_BRIDGE_MM_PMRUNREFUNLOCKPMR, &in, &out);
+      CALL(fd, PVR_SRV_BRIDGE_MM, PVR_SRV_FN_MM_PMRUNREFUNLOCKPMR, &in, &out);
    if (result || out.eError != PVR_SRV_OK)
       vk_bridge_err(VK_ERROR_UNKNOWN, "PVR_SRV_BRIDGE_MM_PMRUNREFUNLOCKPMR", out);
 }
@@ -614,7 +636,7 @@ VkResult pvr_srv_int_map_pages(int fd,
                                uint64_t flags,
                                pvr_dev_addr_t addr)
 {
-   struct ddk111_in_devmemintmappages in = {
+   pvr_srv_in_devmemintmappages in = {
       .hReservation = h64(reservation),
       .hPMR = h64(pmr),
       .ui32PageCount = page_count,
@@ -622,12 +644,12 @@ VkResult pvr_srv_int_map_pages(int fd,
       .uiFlags = (uint32_t)flags,
       .sDevVAddr = addr.addr,
    };
-   struct ddk111_out_devmemintmappages out = {
+   pvr_srv_out_devmemintmappages out = {
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
    int result =
-      CALL(fd, PVR_SRV_BRIDGE_MM, DDK111_BRIDGE_MM_DEVMEMINTMAPPAGES, &in, &out);
+      CALL(fd, PVR_SRV_BRIDGE_MM, PVR_SRV_FN_MM_DEVMEMINTMAPPAGES, &in, &out);
    if (result || out.eError != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_MEMORY_MAP_FAILED,
                            "PVR_SRV_BRIDGE_MM_DEVMEMINTMAPPAGES",
@@ -642,17 +664,17 @@ void pvr_srv_int_unmap_pages(int fd,
                              pvr_dev_addr_t dev_addr,
                              uint32_t page_count)
 {
-   struct ddk111_in_devmemintunmappages in = {
+   pvr_srv_in_devmemintunmappages in = {
       .hReservation = h64(reservation),
       .sDevVAddr = dev_addr.addr,
       .ui32PageCount = page_count,
    };
-   struct ddk111_out_devmemintunmappages out = {
+   pvr_srv_out_devmemintunmappages out = {
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
    int result =
-      CALL(fd, PVR_SRV_BRIDGE_MM, DDK111_BRIDGE_MM_DEVMEMINTUNMAPPAGES, &in, &out);
+      CALL(fd, PVR_SRV_BRIDGE_MM, PVR_SRV_FN_MM_DEVMEMINTUNMAPPAGES, &in, &out);
    if (result || out.eError != PVR_SRV_OK)
       vk_bridge_err(VK_ERROR_UNKNOWN, "PVR_SRV_BRIDGE_MM_DEVMEMINTUNMAPPAGES", out);
 }
@@ -664,18 +686,18 @@ VkResult pvr_srv_int_map_pmr(int fd,
                              uint64_t flags,
                              void **const mapping_out)
 {
-   struct ddk111_in_devmemintmappmr in = {
+   pvr_srv_in_devmemintmappmr in = {
       .hDevmemServerHeap = h64(server_heap),
       .hReservation = h64(reservation),
       .hPMR = h64(pmr),
       .uiMapFlags = (uint32_t)flags,
    };
-   struct ddk111_out_devmemintmappmr out = {
+   pvr_srv_out_devmemintmappmr out = {
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
    int result =
-      CALL(fd, PVR_SRV_BRIDGE_MM, DDK111_BRIDGE_MM_DEVMEMINTMAPPMR, &in, &out);
+      CALL(fd, PVR_SRV_BRIDGE_MM, PVR_SRV_FN_MM_DEVMEMINTMAPPMR, &in, &out);
    if (result || out.eError != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_MEMORY_MAP_FAILED,
                            "PVR_SRV_BRIDGE_MM_DEVMEMINTMAPPMR",
@@ -689,13 +711,13 @@ VkResult pvr_srv_int_map_pmr(int fd,
 
 void pvr_srv_int_unmap_pmr(int fd, void *mapping)
 {
-   struct ddk111_in_devmemintunmappmr in = { .hMapping = h64(mapping) };
-   struct ddk111_out_devmemintunmappmr out = {
+   pvr_srv_in_devmemintunmappmr in = { .hMapping = h64(mapping) };
+   pvr_srv_out_devmemintunmappmr out = {
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
    int result =
-      CALL(fd, PVR_SRV_BRIDGE_MM, DDK111_BRIDGE_MM_DEVMEMINTUNMAPPMR, &in, &out);
+      CALL(fd, PVR_SRV_BRIDGE_MM, PVR_SRV_FN_MM_DEVMEMINTUNMAPPMR, &in, &out);
    if (result || out.eError != PVR_SRV_OK)
       vk_bridge_err(VK_ERROR_UNKNOWN, "PVR_SRV_BRIDGE_MM_DEVMEMINTUNMAPPMR", out);
 }
@@ -707,19 +729,19 @@ VkResult pvr_srv_physmem_import_dmabuf(int fd,
                                        uint64_t *const size_out,
                                        uint64_t *const align_out)
 {
-   struct ddk111_in_physmemimportdmabuf in = {
+   pvr_srv_in_physmemimportdmabuf in = {
       .ifd = buffer_fd,
       .uiFlags = (uint32_t)flags,
       .ui32NameSize = 0,
       .puiName = 0,
    };
-   struct ddk111_out_physmemimportdmabuf out = {
+   pvr_srv_out_physmemimportdmabuf out = {
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
    int result = CALL(fd,
                      PVR_SRV_BRIDGE_DMABUF,
-                     DDK111_BRIDGE_DMABUF_PHYSMEMIMPORTDMABUF,
+                     PVR_SRV_FN_DMABUF_PHYSMEMIMPORTDMABUF,
                      &in,
                      &out);
    if (result || out.eError != PVR_SRV_OK) {
@@ -737,14 +759,14 @@ VkResult pvr_srv_physmem_import_dmabuf(int fd,
 
 VkResult pvr_srv_physmem_export_dmabuf(int fd, void *pmr, int *const fd_out)
 {
-   struct ddk111_in_physmemexportdmabuf in = { .hPMR = h64(pmr) };
-   struct ddk111_out_physmemexportdmabuf out = {
+   pvr_srv_in_physmemexportdmabuf in = { .hPMR = h64(pmr) };
+   pvr_srv_out_physmemexportdmabuf out = {
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
    int result = CALL(fd,
                      PVR_SRV_BRIDGE_DMABUF,
-                     DDK111_BRIDGE_DMABUF_PHYSMEMEXPORTDMABUF,
+                     PVR_SRV_FN_DMABUF_PHYSMEMEXPORTDMABUF,
                      &in,
                      &out);
    if (result || out.eError != PVR_SRV_OK) {
@@ -772,6 +794,10 @@ VkResult pvr_srv_rgx_create_transfer_context(int fd,
                                              void **const usc_pmr_out,
                                              void **const transfer_context_out)
 {
+#if PVR_SRV_DDK_VERSION != 111
+   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
+   return PVR_SRV_UNPORTED("RGXTQ CreateTransferContext");
+#endif
    struct ddk111_in_rgxcreatetransfercontext in = {
       .ui32Priority = priority,
       .ui32FrameworkCmdize = RF_CMD_SIZE(reset_framework_cmd_size),
@@ -807,6 +833,11 @@ VkResult pvr_srv_rgx_create_transfer_context(int fd,
 
 void pvr_srv_rgx_destroy_transfer_context(int fd, void *transfer_context)
 {
+#if PVR_SRV_DDK_VERSION != 111
+   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
+   PVR_SRV_UNPORTED("RGXTQ DestroyTransferContext");
+   return;
+#endif
    struct ddk111_in_rgxdestroytransfercontext in = {
       .hTransferContext = h64(transfer_context),
    };
@@ -848,6 +879,10 @@ VkResult pvr_srv_rgx_submit_transfer2(int fd,
                                       int32_t *const update_fence_2d_out,
                                       int32_t *const update_fence_3d_out)
 {
+#if PVR_SRV_DDK_VERSION != 111
+   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
+   return PVR_SRV_UNPORTED("RGXTQ SubmitTransfer");
+#endif
    VkResult vk_result = VK_SUCCESS;
    uint32_t *fence_counts = calloc(prepare_count, sizeof(uint32_t));
    uint64_t *null_ptrs = calloc(prepare_count, sizeof(uint64_t));
@@ -962,6 +997,10 @@ pvr_srv_rgx_create_compute_context(int fd,
                                    uint32_t max_deadline_ms,
                                    void **const compute_context_out)
 {
+#if PVR_SRV_DDK_VERSION != 111
+   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
+   return PVR_SRV_UNPORTED("RGXCMP CreateComputeContext");
+#endif
    const struct rogue_fwif_static_computecontext_state *state117 =
       (const void *)static_compute_context_state;
    struct ddk111_fwif_static_computecontext_state state = {
@@ -1009,6 +1048,11 @@ pvr_srv_rgx_create_compute_context(int fd,
 
 void pvr_srv_rgx_destroy_compute_context(int fd, void *compute_context)
 {
+#if PVR_SRV_DDK_VERSION != 111
+   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
+   PVR_SRV_UNPORTED("RGXCMP DestroyComputeContext");
+   return;
+#endif
    struct ddk111_in_rgxdestroycomputecontext in = {
       .hComputeContext = h64(compute_context),
    };
@@ -1050,6 +1094,10 @@ VkResult pvr_srv_rgx_kick_compute2(int fd,
                                    char *update_fence_name,
                                    int32_t *const update_fence_out)
 {
+#if PVR_SRV_DDK_VERSION != 111
+   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
+   return PVR_SRV_UNPORTED("RGXCMP KickCDM");
+#endif
    uint64_t *blocks =
       widen(client_update_ufo_sync_prim_block, client_update_count);
    if (client_update_count && !blocks)
@@ -1173,6 +1221,10 @@ pvr_srv_rgx_create_hwrt_dataset(int fd,
                                 uint16_t max_rts,
                                 void **hwrt_dataset_out)
 {
+#if PVR_SRV_DDK_VERSION != 111
+   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
+   return PVR_SRV_UNPORTED("RGXTA3D CreateHWRTData");
+#endif
    struct pvr_srv_ddk111_render_target *rt = calloc(1, sizeof(*rt));
    if (!rt)
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -1276,6 +1328,11 @@ pvr_srv_rgx_create_hwrt_dataset(int fd,
 
 void pvr_srv_rgx_destroy_hwrt_dataset(int fd, void *hwrt_dataset)
 {
+#if PVR_SRV_DDK_VERSION != 111
+   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
+   PVR_SRV_UNPORTED("RGXTA3D DestroyHWRTData");
+   return;
+#endif
    struct pvr_srv_ddk111_hwrt_data *data = hwrt_dataset;
    struct ddk111_in_rgxdestroyhwrtdata in = { .hCleanupCookie = data->cleanup_cookie };
    struct ddk111_out_rgxdestroyhwrtdata out = {
@@ -1311,6 +1368,10 @@ VkResult pvr_srv_rgx_create_free_list(int fd,
                                       uint64_t pmr_offset,
                                       void **const cleanup_cookie_out)
 {
+#if PVR_SRV_DDK_VERSION != 111
+   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
+   return PVR_SRV_UNPORTED("RGXTA3D CreateFreeList");
+#endif
    struct ddk111_in_rgxcreatefreelist in = {
       .ui32ui32MaxFLPages = max_free_list_pages,
       .ui32ui32InitFLPages = init_free_list_pages,
@@ -1344,6 +1405,11 @@ VkResult pvr_srv_rgx_create_free_list(int fd,
 
 void pvr_srv_rgx_destroy_free_list(int fd, void *cleanup_cookie)
 {
+#if PVR_SRV_DDK_VERSION != 111
+   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
+   PVR_SRV_UNPORTED("RGXTA3D DestroyFreeList");
+   return;
+#endif
    struct ddk111_in_rgxdestroyfreelist in = { .hCleanupCookie = h64(cleanup_cookie) };
    struct ddk111_out_rgxdestroyfreelist out = {
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
@@ -1382,6 +1448,10 @@ pvr_srv_rgx_create_render_context(int fd,
                                   uint32_t max_frag_deadline_ms,
                                   void **const render_context_out)
 {
+#if PVR_SRV_DDK_VERSION != 111
+   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
+   return PVR_SRV_UNPORTED("RGXTA3D CreateRenderContext");
+#endif
    const struct rogue_fwif_static_rendercontext_state *state117 =
       (const void *)static_render_context_state;
    const struct rogue_fwif_ta_regs_cswitch *regs117 = &state117->ctx_switch_geom_regs[0];
@@ -1447,6 +1517,11 @@ pvr_srv_rgx_create_render_context(int fd,
 
 void pvr_srv_rgx_destroy_render_context(int fd, void *render_context)
 {
+#if PVR_SRV_DDK_VERSION != 111
+   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
+   PVR_SRV_UNPORTED("RGXTA3D DestroyRenderContext");
+   return;
+#endif
    struct ddk111_in_rgxdestroyrendercontext in = { .hCleanupCookie = h64(render_context) };
    struct ddk111_out_rgxdestroyrendercontext out = {
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
@@ -1516,6 +1591,10 @@ VkResult pvr_srv_rgx_kick_render2(int fd,
                                   uint32_t num_mrts,
                                   uint64_t deadline)
 {
+#if PVR_SRV_DDK_VERSION != 111
+   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
+   return PVR_SRV_UNPORTED("RGXTA3D KickTA3D");
+#endif
    VkResult vk_result = VK_SUCCESS;
    uint64_t *ta_fence_blocks =
       widen(client_geom_fence_sync_prim_block, client_geom_fence_count);
