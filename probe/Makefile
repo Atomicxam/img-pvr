@@ -61,9 +61,11 @@ abi-check:
 	      -o abi_check_memflags113.o abi_check_memflags113.c
 	$(CC) -std=gnu11 -O0 -c -Wall -Wextra -Werror $(INC) $(DDK_INC) -Iddk-shim $(DDK_DEFS) \
 	      -o abi_check_caps113.o abi_check_caps113.c
-	@echo "ABI check OK: bridge ids/structs, memalloc flags and capability flags match DDK 1.13 at $(DDK)"
+	$(CC) -std=gnu11 -O0 -c -Wall -Wextra -Werror $(INC) $(DDK_INC) $(DDK_DEFS) \
+	      -o abi_check_fwif113.o abi_check_fwif113.c
+	@echo "ABI check OK: bridge ids/structs, memalloc flags, capability flags and FWIF structs match DDK 1.13 at $(DDK)"
 
 clean:
-	rm -f $(BINS) pvrprobe.aarch64 pvrmem.aarch64 abi_check_ddk113.o abi_check_memflags113.o abi_check_caps113.o
+	rm -f $(BINS) pvrprobe.aarch64 pvrmem.aarch64 abi_check_ddk113.o abi_check_memflags113.o abi_check_caps113.o abi_check_fwif113.o
 
 .PHONY: all aarch64 abi-check clean
