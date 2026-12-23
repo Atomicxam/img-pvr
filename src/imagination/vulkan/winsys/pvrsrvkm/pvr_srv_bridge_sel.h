@@ -67,13 +67,28 @@
  */
 #define PVR_SRV_CLIENT_BUILD_OPTIONS 0x00000010U
 
-/* RGXCMP.  Only the context pair is bound: the kick is not ported, and in
- * 1.13 the old KickCDM id (2) is RGXFlushComputeData, so it must never be
- * emitted by accident. */
+/*
+ * RGXCMP.  The context pair and the kick are bound; everything else in the
+ * group is still unused.
+ *
+ * The ids moved between 1.11 and 1.13 and they moved onto each other, which is
+ * why no 1.11 number may ever reach a 1.13 kernel:
+ *
+ *   id | 1.11                  | 1.13
+ *   ---+-----------------------+--------------------------------
+ *    2 | RGXKickCDM            | RGXFlushComputeData
+ *    6 | NotifyWriteOffsetUpdt | RGXKickCDM2
+ *    7 | RGXKickCDM2           | RGXSetComputeContextProperty
+ *
+ * So the 1.11 kick id would flush a context under 1.13, and the 1.11 KickCDM2
+ * id would set a context property.  Both are silent wrong answers rather than
+ * errors, which is exactly what PVR_SRV_UNPORTED() exists to prevent.
+ */
 #define PVR_SRV_FN_RGXCMP_CREATECOMPUTECONTEXT \
    DDK113_BRIDGE_RGXCMP_RGXCREATECOMPUTECONTEXT
 #define PVR_SRV_FN_RGXCMP_DESTROYCOMPUTECONTEXT \
    DDK113_BRIDGE_RGXCMP_RGXDESTROYCOMPUTECONTEXT
+#define PVR_SRV_FN_RGXCMP_KICKCDM2 DDK113_BRIDGE_RGXCMP_RGXKICKCDM2
 
 #define PVR_SRV_FN_SRVCORE_CONNECT DDK113_BRIDGE_SRVCORE_CONNECT
 #define PVR_SRV_FN_SRVCORE_DISCONNECT DDK113_BRIDGE_SRVCORE_DISCONNECT

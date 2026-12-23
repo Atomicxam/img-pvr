@@ -1158,7 +1158,13 @@ void pvr_srv_rgx_destroy_compute_context(int fd, void *compute_context)
 #endif
 }
 
-/* 1.11's compute kick takes no sync PMRs, work group counts or deadline. */
+/*
+ * The compute kick: the one call that actually puts work on the GPU.
+ *
+ * 1.11's compute kick takes no sync PMRs, work group counts or deadline.
+ * 1.13's takes the last three and still takes no sync PMRs, so each version
+ * marshals its own struct; see the 1.13 branch for the field-by-field story.
+ */
 VkResult pvr_srv_rgx_kick_compute2(int fd,
                                    void *compute_context,
                                    uint32_t client_update_count,
@@ -1180,10 +1186,114 @@ VkResult pvr_srv_rgx_kick_compute2(int fd,
                                    char *update_fence_name,
                                    int32_t *const update_fence_out)
 {
-#if PVR_SRV_DDK_VERSION != 111
+#if PVR_SRV_DDK_VERSION == 113
+   /*
+    * RGXKickCDM2, bridge (129, 6).  Four differences from the 1.11 call this
+    * fork was written against, all of them read off the kernel's own generated
+    * header (generated/rogue/rgxcmp_bridge/common_rgxcmp_bridge.h) and proved
+    * by probe/abi_check_ddk113.c:
+    *
+    *   - sizeof(struct ddk113_in_rgxkickcdm2) == 92.  That is also the
+    *     in-size the stock vendor client passes for this call. [VERIFICADO]
+    *   - There is no ui32ClientFenceCount / ui32ServerSyncCount pair: 1.13
+    *     dropped client fences and server syncs from the compute kick, so the
+    *     only pre-condition left is the check fence fd.
+    *   - ui32NumOfWorkgroups, ui32NumOfWorkitems and ui64DeadlineInus are real
+    *     bridge fields.  1.11 had nowhere to put them and this winsys was
+    *     dropping them on the floor.
+    *   - There are no sync PMR fields at all.  A caller asking for PMR
+    *     sync-on-kick cannot be served, so it is told, rather than having its
+    *     request silently ignored.
+    *
+    * ui32ClientCacheOpSeqNum is 0, which means "no cache-op dependency".  This
+    * platform has no cache coherency in either direction (connect capability
+    * flags 0x200, no bit 0..2), so a caller that wrote the control stream or
+    * the shader data with the CPU must have flushed it with CACHE/CACHEOPQUEUE
+    * before getting here; passing that call's sequence number instead of 0
+    * would let the firmware order the kick behind the flush.  The Mesa-facing
+    * signature has no parameter for it.  [PENDIENTE, see FASE4 §]
+    */
+   if (sync_pmr_count != 0) {
+      return vk_errorf(NULL,
+                       VK_ERROR_FEATURE_NOT_PRESENT,
+                       "RGXKickCDM2 on Services DDK 1.13 has no sync PMR "
+                       "fields; refusing to drop %u of them silently",
+                       sync_pmr_count);
+   }
+
+   /*
+    * The firmware's own align-check table says RGXFWIF_CMD_COMPUTE is exactly
+    * 32 bytes on this core, so a command of any other length is a caller bug
+    * and must not be put on the wire: the server would copy ui32CmdSize bytes
+    * into a CCB slot sized by its own idea of the struct.
+    */
+   if (cmd_size != DDK113_FWIF_CMD_COMPUTE_SIZE) {
+      return vk_errorf(NULL,
+                       VK_ERROR_INITIALIZATION_FAILED,
+                       "CDM command is %u bytes; RGXFWIF_CMD_COMPUTE on this "
+                       "firmware is %u",
+                       cmd_size,
+                       DDK113_FWIF_CMD_COMPUTE_SIZE);
+   }
+
+   if (!cdm_cmd || !compute_context) {
+      return vk_errorf(NULL,
+                       VK_ERROR_INITIALIZATION_FAILED,
+                       "RGXKickCDM2 needs both a compute context and a "
+                       "command");
+   }
+
+   uint64_t *blocks113 =
+      widen(client_update_ufo_sync_prim_block, client_update_count);
+   if (client_update_count && !blocks113)
+      return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   struct ddk113_in_rgxkickcdm2 in113 = {
+      .hComputeContext = h64(compute_context),
+      .ui32ClientCacheOpSeqNum = 0,
+      .ui32ClientUpdateCount = client_update_count,
+      .phClientUpdateUFOSyncPrimBlock = h64(blocks113),
+      .pui32ClientUpdateOffset = h64(client_update_offset),
+      .pui32ClientUpdateValue = h64(client_update_value),
+      .hCheckFenceFd = check_fence,
+      .hUpdateTimeline = update_timeline,
+      .puiUpdateFenceName = h64(update_fence_name),
+      .ui32CmdSize = cmd_size,
+      .psDMCmd = h64(cdm_cmd),
+      .ui32PDumpFlags = pdump_flags,
+      .ui32ExtJobRef = ext_job_ref,
+      .ui32NumOfWorkgroups = num_work_groups,
+      .ui32NumOfWorkitems = num_work_items,
+      .ui64DeadlineInus = max_deadline_us,
+   };
+   struct ddk113_out_rgxkickcdm2 out113 = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result113 = CALL(fd,
+                        PVR_SRV_BRIDGE_RGXCMP,
+                        PVR_SRV_FN_RGXCMP_KICKCDM2,
+                        &in113,
+                        &out113);
+   free(blocks113);
+   if (result113 || out113.eError != PVR_SRV_OK) {
+      /* There is no 'retry' VkResult, so treat it as VK_NOT_READY instead. */
+      if (result113 == PVR_SRV_ERROR_RETRY ||
+          out113.eError == PVR_SRV_ERROR_RETRY)
+         return VK_NOT_READY;
+
+      return vk_bridge_err(VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                           "PVR_SRV_BRIDGE_RGXCMP_RGXKICKCDM2",
+                           out113);
+   }
+
+   *update_fence_out = out113.hUpdateFence;
+
+   return VK_SUCCESS;
+#elif PVR_SRV_DDK_VERSION != 111
    /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
    return PVR_SRV_UNPORTED("RGXCMP KickCDM");
-#endif
+#else
    uint64_t *blocks =
       widen(client_update_ufo_sync_prim_block, client_update_count);
    if (client_update_count && !blocks)
@@ -1230,6 +1340,7 @@ VkResult pvr_srv_rgx_kick_compute2(int fd,
    *update_fence_out = out.hUpdateFence;
 
    return VK_SUCCESS;
+#endif
 }
 
 /* 1.17 creates a dataset of ROGUE_FWIF_NUM_RTDATAS render target datas in one call; 1.11
