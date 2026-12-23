@@ -47,7 +47,7 @@ DDK ?=
 DDK_CORE ?= cores/rgxcore_km_22.87.104.18.h
 DDK_CFG  ?= configs/rgxconfig_km_22.V.104.18.h
 DDK_INC = -I$(DDK)/include -I$(DDK)/include/public -I$(DDK)/include/rogue \
-          -I$(DDK)/services/include -I$(DDK)/services/include/rogue -I$(DDK)/services/include/shared -I$(DDK)/hwdefs/rogue -I$(DDK)/hwdefs/rogue/km \
+          -I$(DDK)/services/include -I$(DDK)/services/include/rogue -I$(DDK)/services/include/shared -I$(DDK)/services/shared/include -I$(DDK)/hwdefs/rogue -I$(DDK)/hwdefs/rogue/km \
           $(patsubst %,-I%,$(wildcard $(DDK)/generated/rogue/*_bridge))
 DDK_DEFS = -DSUPPORT_RGX=1 -DLINUX \
            -DRGX_BVNC_CORE_KM_HEADER='"$(DDK_CORE)"' \
@@ -59,9 +59,11 @@ abi-check:
 	      -o abi_check_ddk113.o abi_check_ddk113.c
 	$(CC) -std=gnu11 -O0 -c -Wall -Wextra -Werror $(INC) $(DDK_INC) $(DDK_DEFS) \
 	      -o abi_check_memflags113.o abi_check_memflags113.c
-	@echo "ABI check OK: bridge ids/structs and memalloc flags match DDK 1.13 at $(DDK)"
+	$(CC) -std=gnu11 -O0 -c -Wall -Wextra -Werror $(INC) $(DDK_INC) -Iddk-shim $(DDK_DEFS) \
+	      -o abi_check_caps113.o abi_check_caps113.c
+	@echo "ABI check OK: bridge ids/structs, memalloc flags and capability flags match DDK 1.13 at $(DDK)"
 
 clean:
-	rm -f $(BINS) pvrprobe.aarch64 pvrmem.aarch64 abi_check_ddk113.o abi_check_memflags113.o
+	rm -f $(BINS) pvrprobe.aarch64 pvrmem.aarch64 abi_check_ddk113.o abi_check_memflags113.o abi_check_caps113.o
 
 .PHONY: all aarch64 abi-check clean

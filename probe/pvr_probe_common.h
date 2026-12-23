@@ -29,6 +29,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+#include "pvr_probe_caps_ddk113.h"
 #include "pvr_srv_bridge_ddk113.h"
 #include "pvr_srv_error_ddk113.h"
 
@@ -114,15 +115,9 @@ _Static_assert(offsetof(struct pvr_drm_srvkm_cmd, in_data_size) == 24, "cmd.in_d
  */
 #define PVR_SRV_RGX_BUILD_OPTIONS_KM 0x00000010U
 
-/* srvcore.c capability flag bits reported back by CONNECT (services_km.h). */
-#define PVR_SRV_CACHE_COHERENT_DEVICE_FLAG 0x1U
-#define PVR_SRV_CACHE_COHERENT_CPU_FLAG 0x2U
-#define PVR_SRV_CACHE_COHERENT_EMULATE_FLAG 0x4U
-#define PVR_SRV_NONMAPPABLE_MEMORY_PRESENT_FLAG 0x8U
-#define PVR_SRV_FBCDC_V3_1_USED 0x10U
-#define PVR_SRV_DEVMEM_SVM_ALLOC_UNSUPPORTED 0x20U
-#define PVR_SRV_DEVMEM_SVM_ALLOC_SUPPORTED 0x40U
-#define PVR_SRV_DEVMEM_SVM_ALLOC_CANFAIL 0x80U
+/* Capability flags CONNECT reports back.  Values and names come from
+ * services/shared/include/device_connection.h and are asserted against it in
+ * probe/abi_check_caps113.c -- FASE 2 had five of these wrong. */
 
 /* Expected sizes, written out so a regenerated header cannot silently move. */
 _Static_assert(sizeof(struct ddk113_in_connect) == 16, "IN_CONNECT");
