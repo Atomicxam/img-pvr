@@ -734,9 +734,22 @@ static void pvr_finish_null_pages(struct pvr_device *device)
    pvr_bo_free(device, device->null_state.zero_bo);
 }
 
+/* Bring-up aid for DDK 1.13, where RGXCreateHWRTDataSet is not ported yet:
+ * without the dummy render target the device can still run compute.  Any
+ * render that needs it is unsupported in this mode. */
+static bool pvr_device_compute_only(void)
+{
+   const char *env = getenv("PVR_T220_COMPUTE_ONLY");
+
+   return env && env[0] == '1';
+}
+
 static VkResult pvr_device_dummy_rt_init(struct pvr_device *device)
 {
    VkResult result;
+
+   if (pvr_device_compute_only())
+      return VK_SUCCESS;
 
    result = pvr_arch_render_target_dataset_create(device,
                                                   1, /* width */
@@ -765,6 +778,9 @@ err_render_target_dataset_destroy:
 
 static void pvr_device_dummy_rt_finish(struct pvr_device *device)
 {
+   if (!device->dummy_rt.rt_dataset)
+      return;
+
    pvr_bo_suballoc_free(device->dummy_rt.ppp_state_bo);
    pvr_render_target_dataset_destroy(device->dummy_rt.rt_dataset);
 }
