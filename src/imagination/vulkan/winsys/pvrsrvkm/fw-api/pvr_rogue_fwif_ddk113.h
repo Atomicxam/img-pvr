@@ -14,8 +14,13 @@
  *   live in rgx_fwif_client.h, which Imagination ships only with the
  *   user-mode DDK.  It is NOT in the kernel drop, so there is nothing to
  *   assert against and nothing here is verified.  Do not emit a kick built
- *   from PART B until probe/pvralign has confirmed it against the firmware:
- *   see the PVR_FWIF113_CMD_LAYOUT_CONFIRMED gate at the end.
+ *   from PART B until probe/pvralign has confirmed it against the firmware.
+ *   (Fase 7 update: the actual gate ended up being the runtime
+ *   PVR_T220_ENABLE_RENDER=1 env var checked in pvr_arch_srv_job_render.c's
+ *   PVR_PER_ARCH(srv_winsys_render_submit), not a compile-time macro named
+ *   PVR_FWIF113_CMD_LAYOUT_CONFIRMED as this paragraph originally
+ *   forward-referenced -- same intent, see PART C below for the structs
+ *   this unlocks and exactly how unconfirmed they still are.)
  *
  * How PART B can be settled without guessing: the firmware itself publishes
  * the authoritative sizeof/offsetof table.  RGXFWSetupAlignChecks()
@@ -533,5 +538,87 @@ ddk113_cdm_cmd_init_one_slot(struct ddk113_fwif_cmd_compute *cmd,
    ((uint32_t)DDK113_CDMCTRL_BLOCK_TYPE_STREAM_TERMINATE                      \
     << DDK113_CDMCTRL_BLOCK_TYPE_SHIFT)
 #define DDK113_CDMCTRL_GUARD_SIZE 64U
+
+/* ========================================================================
+ * PART C (fase 7) - RGXFWIF_CMDTA / RGXFWIF_CMD3D.
+ *
+ * MEASURED (SRVCORE/ALIGNMENTCHECK, fase 3-5; DDK113_FWIF_CMDTA_SIZE etc.
+ * above): CMDTA is 80 bytes, register block at byte 16 (64 bytes left);
+ * CMD3D is 320 bytes, register block also at byte 16 (304 bytes left).
+ *
+ * NOT measured, and NOT safely derivable from 1.11/1.17 comparison alone --
+ * the proof is RGXFWIF_CMD_COMPUTE itself (PART B above), the one register
+ * block in this file that WAS measured byte-by-byte on a SM-T220.
+ * "1.11's order minus the registers 1.13 drops" would predict
+ * cdm_ctrl_stream_base stays third (1.11 order: tpu_border_colour_table,
+ * tpu_yuv_csc_table, tpu, cdm_ctrl_stream_base); measured, it is SECOND
+ * (byte 8), with two new 32-bit fields ahead of the one 64-bit register
+ * left over. 1.13 reorders and adds fields; it does not just trim.
+ *
+ * ddk113_fwif_ta_regs below keeps 1.11's 9 TA registers minus
+ * tpu_yuv_csc_table (the one register PART B proved 1.13 drops from the
+ * analogous compute block too), in 1.11's relative order: a [SUPUESTO]
+ * placeholder, chosen only because the arithmetic happens to balance
+ * (72 - 8 = 64, exactly the 1.13 TA register block size). Weak supporting
+ * evidence, not proof -- see the compute counter-example above.
+ *
+ * ddk113_fwif_cmd_3d's register block is left OPAQUE on purpose: the same
+ * subtraction does not even balance (1.11's 3d_regs is 296 bytes; minus
+ * tpu_yuv_csc_table is 288, not 1.13's 304 -- 1.13 needs MORE room, not
+ * less, so simple trimming is not just unproven here, it is arithmetically
+ * contradicted). Naming fields that cannot even be size-checked would look
+ * more certain than "zeroed and admittedly not modeled," which is the
+ * honest state.
+ *
+ * The 16-byte header ahead of both register blocks is undocumented in
+ * either direction; header_word0 is guessed to carry per-kick flags
+ * (FIRSTKICK/LASTKICK and whatever replaced 1.11's "vendor sets bit 20 on
+ * every kick") because every DDK generation seen in this fork puts flags at
+ * or near the front of a command header -- [SUPUESTO], not measured.
+ *
+ * The only way to actually settle any of this is the same one-byte-at-a-time
+ * probing probe/pvralign and probe/pvrkick used to find CMD_COMPUTE's byte
+ * 8, this time on CMDTA/CMD3D -- NOT attempted here, there is no tablet in
+ * this session. The caller (pvr_arch_srv_job_render.c,
+ * PVR_PER_ARCH(srv_winsys_render_submit)) refuses to build or send either
+ * of these unless PVR_T220_ENABLE_RENDER=1 is set, for exactly this reason.
+ */
+struct ddk113_fwif_ta_regs {
+   uint64_t ppp_ctrl;
+   uint64_t te_psg;
+   uint64_t vdm_ctrl_stream_base;
+   uint64_t tpu_border_colour_table;
+   uint64_t tpu;
+   uint64_t vdm_context_resume_task0_size;
+   uint64_t pds_ctrl;
+   uint64_t vdm_sync_pds_data;
+};
+
+struct ddk113_fwif_cmd_ta {
+   uint32_t header_word0; /* [SUPUESTO] guessed to be flags */
+   uint32_t header_word1; /* [SUPUESTO] */
+   uint32_t header_word2; /* [SUPUESTO] */
+   uint32_t header_word3; /* [SUPUESTO] */
+   struct ddk113_fwif_ta_regs regs;
+};
+
+struct ddk113_fwif_cmd_3d {
+   uint32_t header_word0; /* [SUPUESTO] */
+   uint32_t header_word1; /* [SUPUESTO] */
+   uint32_t header_word2; /* [SUPUESTO] */
+   uint32_t header_word3; /* [SUPUESTO] */
+   uint8_t regs[304];     /* opaque -- not modeled, see comment above */
+};
+
+_Static_assert(sizeof(struct ddk113_fwif_cmd_ta) == DDK113_FWIF_CMDTA_SIZE,
+               "CMDTA size");
+_Static_assert(offsetof(struct ddk113_fwif_cmd_ta, regs)
+                  == DDK113_FWIF_CMDTA_REGS_OFFSET,
+               "CMDTA regs offset");
+_Static_assert(sizeof(struct ddk113_fwif_cmd_3d) == DDK113_FWIF_CMD3D_SIZE,
+               "CMD3D size");
+_Static_assert(offsetof(struct ddk113_fwif_cmd_3d, regs)
+                  == DDK113_FWIF_CMD3D_REGS_OFFSET,
+               "CMD3D regs offset");
 
 #endif /* PVR_ROGUE_FWIF_DDK113_H */

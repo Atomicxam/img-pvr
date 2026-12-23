@@ -2074,6 +2074,17 @@ void pvr_srv_rgx_destroy_render_context(int fd, void *render_context)
 /* 1.11 names the depth and stencil buffers apart (the combined ZS buffer goes in as Z) and
  * the HWRT data by its cleanup cookie; it also takes 3D fences (none here), a cache-op
  * sequence number and whether this TA is the last of the scene. */
+/* RGXKICKTA3D2's payload is the biggest single struct ported in this fork, but the shape
+ * is solid: read straight from the kernel's generated/rogue/rgxta3d_bridge/common_rgxta3d_bridge.h
+ * via DDK113_BRIDGE_RGXTA3D (abi-checked), not guessed. 1.13 drops bbLastTAInScene,
+ * ui32ServerTASyncPrims/ui32Server3DSyncPrims, ui32Client3DFenceCount and hSBuffer (none of
+ * those exist in the 1.13 struct); hKMHWRTDataSet takes the handle created by
+ * pvr_srv_rgx_create_hwrt_dataset() directly -- no cleanup-cookie indirection, no FW address
+ * (see that function's comment). What is genuinely unverified is everything INSIDE cmd_geom/
+ * cmd_frag_pr/cmd_frag: see fw-api/pvr_rogue_fwif_ddk113.h PART C. This whole function refuses
+ * to run unless PVR_T220_ENABLE_RENDER=1 is set, independently of DDK version selection,
+ * because unlike every other bridge call ported so far this one submits a real GPU workload
+ * built from an admittedly-unproven command layout. */
 VkResult pvr_srv_rgx_kick_render2(int fd,
                                   void *render_ctx,
                                   uint32_t client_geom_fence_count,
@@ -2123,10 +2134,198 @@ VkResult pvr_srv_rgx_kick_render2(int fd,
                                   uint32_t num_mrts,
                                   uint64_t deadline)
 {
-#if PVR_SRV_DDK_VERSION != 111
-   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
-   return PVR_SRV_UNPORTED("RGXTA3D KickTA3D");
-#endif
+#if PVR_SRV_DDK_VERSION == 113
+   if (!getenv("PVR_T220_ENABLE_RENDER")) {
+      return vk_errorf(NULL,
+                       VK_ERROR_FEATURE_NOT_PRESENT,
+                       "RGXTA3D KickTA3D2 is ported but unconfirmed on DDK 1.13 "
+                       "(see fw-api/pvr_rogue_fwif_ddk113.h PART C); set "
+                       "PVR_T220_ENABLE_RENDER=1 to try it anyway");
+   }
+
+   /*
+    * Translate the commands pvr_arch_srv_job_render.c built 1.11-shaped (it is
+    * not DDK-version-aware, same as pvr_arch_srv_job_compute.c -- see
+    * pvr_srv_rgx_kick_compute2 above for the precedent this follows) into the
+    * 1.13-shaped structs from fw-api/pvr_rogue_fwif_ddk113.h PART C. Unlike
+    * the compute translation, the register CONTENT on the 1.13 side is not
+    * proven: see that file for exactly what is and is not known. The TA
+    * registers carry real (if maybe mis-placed) values; the 3D registers are
+    * sent as zero because there is no field-level mapping to even attempt.
+    *
+    * A direct caller (not Mesa) may pass an already-1.13-shaped buffer of
+    * exactly the native size instead; anything else is refused rather than
+    * copied into a CCB slot of the wrong size.
+    */
+   struct ddk113_fwif_cmd_ta cmd113_ta = { 0 };
+   struct ddk113_fwif_cmd_3d cmd113_pr = { 0 };
+   struct ddk113_fwif_cmd_3d cmd113_frag = { 0 };
+
+   if (!cmd_geom || cmd_geom_size != sizeof(struct ddk111_fwif_cmd_ta)) {
+      if (cmd_geom && cmd_geom_size == sizeof(cmd113_ta)) {
+         memcpy(&cmd113_ta, cmd_geom, sizeof(cmd113_ta));
+      } else {
+         return vk_errorf(NULL,
+                          VK_ERROR_INITIALIZATION_FAILED,
+                          "RGXKickTA3D2: geometry command is %u bytes, "
+                          "expected %zu (1.11-shaped, to translate) or %zu "
+                          "(already 1.13-shaped)",
+                          cmd_geom_size,
+                          sizeof(struct ddk111_fwif_cmd_ta),
+                          sizeof(cmd113_ta));
+      }
+   } else {
+      const struct ddk111_fwif_cmd_ta *src = (const void *)cmd_geom;
+
+      cmd113_ta.header_word0 = src->flags;
+      cmd113_ta.regs.ppp_ctrl = src->regs.ppp_ctrl;
+      cmd113_ta.regs.te_psg = src->regs.te_psg;
+      cmd113_ta.regs.vdm_ctrl_stream_base = src->regs.vdm_ctrl_stream_base;
+      cmd113_ta.regs.tpu_border_colour_table = src->regs.tpu_border_colour_table;
+      cmd113_ta.regs.tpu = src->regs.tpu;
+      cmd113_ta.regs.vdm_context_resume_task0_size =
+         src->regs.vdm_context_resume_task0_size;
+      cmd113_ta.regs.pds_ctrl = src->regs.pds_ctrl;
+      cmd113_ta.regs.vdm_sync_pds_data = src->regs.vdm_sync_pds_data;
+      /* src->regs.tpu_yuv_csc_table has no slot, same reasoning as the
+       * compute translation above. */
+   }
+
+   if (kick_pr) {
+      if (!cmd_frag_pr || cmd_frag_pr_size != sizeof(struct ddk111_fwif_cmd_3d)) {
+         if (cmd_frag_pr && cmd_frag_pr_size == sizeof(cmd113_pr)) {
+            memcpy(&cmd113_pr, cmd_frag_pr, sizeof(cmd113_pr));
+         } else {
+            return vk_errorf(NULL,
+                             VK_ERROR_INITIALIZATION_FAILED,
+                             "RGXKickTA3D2: PR command is %u bytes, expected "
+                             "%zu or %zu",
+                             cmd_frag_pr_size,
+                             sizeof(struct ddk111_fwif_cmd_3d),
+                             sizeof(cmd113_pr));
+         }
+      } else {
+         const struct ddk111_fwif_cmd_3d *src = (const void *)cmd_frag_pr;
+         cmd113_pr.header_word0 = src->flags;
+         /* regs left zero: fw-api/pvr_rogue_fwif_ddk113.h PART C, not modeled. */
+      }
+   }
+
+   if (kick_frag && cmd_frag_size) {
+      if (cmd_frag_size != sizeof(struct ddk111_fwif_cmd_3d)) {
+         if (cmd_frag && cmd_frag_size == sizeof(cmd113_frag)) {
+            memcpy(&cmd113_frag, cmd_frag, sizeof(cmd113_frag));
+         } else {
+            return vk_errorf(NULL,
+                             VK_ERROR_INITIALIZATION_FAILED,
+                             "RGXKickTA3D2: 3D command is %u bytes, expected "
+                             "%zu or %zu",
+                             cmd_frag_size,
+                             sizeof(struct ddk111_fwif_cmd_3d),
+                             sizeof(cmd113_frag));
+         }
+      } else {
+         const struct ddk111_fwif_cmd_3d *src = (const void *)cmd_frag;
+         cmd113_frag.header_word0 = src->flags;
+      }
+   }
+
+   VkResult vk_result = VK_SUCCESS;
+   uint64_t *ta_fence_blocks =
+      widen(client_geom_fence_sync_prim_block, client_geom_fence_count);
+   uint64_t *ta_update_blocks =
+      widen(client_geom_update_sync_prim_block, client_geom_update_count);
+   uint64_t *frag_update_blocks =
+      widen(client_frag_update_sync_prim_block, client_frag_update_count);
+   uint64_t *pmrs = widen(sync_pmrs, sync_pmr_count);
+
+   if ((client_geom_fence_count && !ta_fence_blocks) ||
+       (client_geom_update_count && !ta_update_blocks) ||
+       (client_frag_update_count && !frag_update_blocks) ||
+       (sync_pmr_count && !pmrs)) {
+      vk_result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto out_free_113;
+   }
+
+   struct ddk113_in_rgxkickta3d2 in = {
+      .hRenderContext = h64(render_ctx),
+      .ui32ClientCacheOpSeqNum = 0,
+      .ui32ClientTAFenceCount = client_geom_fence_count,
+      .phClientTAFenceSyncPrimBlock = h64(ta_fence_blocks),
+      .pui32ClientTAFenceSyncOffset = h64(client_geom_fence_sync_offset),
+      .pui32ClientTAFenceValue = h64(client_geom_fence_value),
+      .ui32ClientTAUpdateCount = client_geom_update_count,
+      .phClientTAUpdateSyncPrimBlock = h64(ta_update_blocks),
+      .pui32ClientTAUpdateSyncOffset = h64(client_geom_update_sync_offset),
+      .pui32ClientTAUpdateValue = h64(client_geom_update_value),
+      .ui32Client3DUpdateCount = client_frag_update_count,
+      .phClient3DUpdateSyncPrimBlock = h64(frag_update_blocks),
+      .pui32Client3DUpdateSyncOffset = h64(client_frag_update_sync_offset),
+      .pui32Client3DUpdateValue = h64(client_frag_update_value),
+      .hPRFenceUFOSyncPrimBlock = h64(pr_fence_ufo_sync_prim_block),
+      .ui32FRFenceUFOSyncOffset = client_pr_fence_ufo_sync_offset,
+      .ui32FRFenceValue = client_pr_fence_value,
+      .hCheckFence = check_fence,
+      .hUpdateTimeline = update_timeline,
+      .puiUpdateFenceName = h64(update_fence_name),
+      .hCheckFence3D = check_fence_frag,
+      .hUpdateTimeline3D = update_timeline_frag,
+      .puiUpdateFenceName3D = h64(update_fence_name_frag),
+      .ui32TACmdSize = sizeof(cmd113_ta),
+      .psTACmd = h64(&cmd113_ta),
+      .ui323DPRCmdSize = kick_pr ? sizeof(cmd113_pr) : 0,
+      .ps3DPRCmd = kick_pr ? h64(&cmd113_pr) : 0,
+      .ui323DCmdSize = (kick_frag && cmd_frag_size) ? sizeof(cmd113_frag) : 0,
+      .ps3DCmd = (kick_frag && cmd_frag_size) ? h64(&cmd113_frag) : 0,
+      .ui32ExtJobRef = ext_job_ref,
+      .bbKickTA = kick_geom,
+      .bbKickPR = kick_pr,
+      .bbKick3D = kick_frag,
+      .bbAbort = abort,
+      .ui32PDumpFlags = pdump_flags,
+      .hKMHWRTDataSet = h64(hw_rt_dataset),
+      .hZSBuffer = h64(zs_buffer),
+      .hMSAAScratchBuffer = h64(msaa_scratch_buffer),
+      .ui32SyncPMRCount = sync_pmr_count,
+      .pui32SyncPMRFlags = h64(sync_pmr_flags),
+      .phSyncPMRs = h64(pmrs),
+      .ui32RenderTargetSize = render_target_size,
+      .ui32NumberOfDrawCalls = num_draw_calls,
+      .ui32NumberOfIndices = num_indices,
+      .ui32NumberOfMRTs = num_mrts,
+      .ui64Deadline = deadline,
+   };
+   struct ddk113_out_rgxkickta3d2 out = {
+      .hUpdateFence = -1,
+      .hUpdateFence3D = -1,
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_RGXTA3D,
+                     PVR_SRV_FN_RGXTA3D_KICKTA3D2,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
+      if (result == PVR_SRV_ERROR_RETRY || out.eError == PVR_SRV_ERROR_RETRY)
+         vk_result = VK_NOT_READY;
+      else
+         vk_result = vk_bridge_err(VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                                   "PVR_SRV_BRIDGE_RGXTA3D_RGXKICKTA3D2",
+                                   out);
+      goto out_free_113;
+   }
+
+   *update_fence_out = out.hUpdateFence;
+   *update_fence_frag_out = out.hUpdateFence3D;
+
+out_free_113:
+   free(pmrs);
+   free(frag_update_blocks);
+   free(ta_update_blocks);
+   free(ta_fence_blocks);
+   return vk_result;
+#else
    VkResult vk_result = VK_SUCCESS;
    uint64_t *ta_fence_blocks =
       widen(client_geom_fence_sync_prim_block, client_geom_fence_count);
@@ -2231,4 +2430,5 @@ out_free:
    free(ta_update_blocks);
    free(ta_fence_blocks);
    return vk_result;
+#endif
 }
