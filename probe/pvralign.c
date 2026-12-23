@@ -60,7 +60,7 @@ _Static_assert(DDK113_ALIGN_CHECKS_UM_COUNT <= DDK113_FWIF_ALIGN_CHECKS_UM_MAX,
  * The sentinel the unknown slots are sent as.  Requirements: it must differ
  * from any plausible size or offset so the firmware value is always printed,
  * and it must survive the uint32 round trip.  The kernel prints both values
- * with %d, so this shows up as -559038242 in the log; that is fine and makes
+ * with %d, so this shows up as -559038754 in the log; that is fine and makes
  * the sentinel lines easy to grep.
  */
 #define PVRALIGN_SENTINEL 0xDEADBEDEU
