@@ -931,6 +931,24 @@ static void pvr_early_init_shader_data(pco_data *data,
                                        const void *pCreateInfo,
                                        struct pvr_device *const device);
 
+static bool
+pvr_fs_has_trivial_ms(const struct vk_graphics_pipeline_state *state)
+{
+   if (!state->ms ||
+       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
+       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_MASK) ||
+       BITSET_TEST(state->dynamic,
+                   MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) ||
+       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE)) {
+      return false;
+   }
+
+   return state->ms->rasterization_samples == VK_SAMPLE_COUNT_1_BIT &&
+          (state->ms->sample_mask & 1) &&
+          !state->ms->alpha_to_coverage_enable &&
+          !state->ms->alpha_to_one_enable;
+}
+
 static void
 pvr_preprocess_shader_data(pco_data *data,
                            nir_shader *nir,
@@ -2847,6 +2865,8 @@ pvr_preprocess_shader_data(pco_data *data,
       data->fs.uses.alpha_to_coverage = false;
       if (state->ms)
          data->fs.uses.alpha_to_coverage = state->ms->alpha_to_coverage_enable;
+
+      data->fs.trivial_ms = pvr_fs_has_trivial_ms(state);
 
       if (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES) ||
           (state->cb && state->cb->color_write_enables !=

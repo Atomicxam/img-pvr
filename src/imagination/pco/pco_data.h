@@ -105,6 +105,12 @@ typedef struct _pco_fs_data {
 
    uint16_t rasterization_samples;
 
+   /** Whether it is known at compile time that there is a single sample, that it
+    * is enabled in the sample mask, and that alpha to coverage and alpha to one
+    * are off. None of them needs to be emulated in the shader then.
+    */
+   bool trivial_ms;
+
    pco_range tile_buffers;
 
    pco_range sample_locations;
