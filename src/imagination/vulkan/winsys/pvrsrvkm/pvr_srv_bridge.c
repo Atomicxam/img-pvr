@@ -754,6 +754,9 @@ VkResult pvr_srv_physmem_import_dmabuf(int fd,
                      &in,
                      &out);
    if (result || out.eError != PVR_SRV_OK) {
+      if (getenv("PVR_SRV_TRACE_BRIDGES"))
+         fprintf(stderr, "pvr-srv-bridge: dma-buf import: rc %d errno %d eError %u\n",
+                 result, errno, out.eError);
       return vk_bridge_err(VK_ERROR_INVALID_EXTERNAL_HANDLE,
                            "PVR_SRV_BRIDGE_DMABUF_PHYSMEMIMPORTDMABUF",
                            out);
