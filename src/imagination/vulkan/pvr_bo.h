@@ -57,6 +57,12 @@ struct pvr_bo {
    struct pvr_winsys_bo *bo;
    struct pvr_winsys_vma *vma;
    uint32_t ref_count;
+
+   /* Original #pvr_bo_alloc() PVR_BO_ALLOC_FLAG_* request this bo was last
+    * created/reused with. Kept so a freed bo can be considered for
+    * recycling with matching semantics (see the bo cache in pvr_bo.c).
+    */
+   uint64_t alloc_flags;
 };
 
 struct pvr_suballocator {
