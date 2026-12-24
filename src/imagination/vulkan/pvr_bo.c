@@ -29,6 +29,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <dlfcn.h>
 #include <vulkan/vulkan.h>
 
 #if defined(HAVE_VALGRIND)
@@ -347,6 +348,19 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
 {
    struct pvr_bo *pvr_bo;
    VkResult result;
+
+   if (getenv("PVR_SRV_TRACE_ALLOC_CALLER")) {
+      Dl_info info;
+      void *caller = __builtin_return_address(0);
+      if (dladdr(caller, &info)) {
+         unsigned long off = (unsigned long)caller - (unsigned long)info.dli_fbase;
+         fprintf(stderr, "pvr_bo_alloc: size=%lu caller_off=0x%lx sym=%s\n",
+                 (unsigned long)size, off, info.dli_sname ? info.dli_sname : "?");
+      } else {
+         fprintf(stderr, "pvr_bo_alloc: size=%lu caller=%p (sin dladdr)\n",
+                 (unsigned long)size, caller);
+      }
+   }
 
    pvr_bo = pvr_bo_alloc_bo(device);
    if (!pvr_bo) {
