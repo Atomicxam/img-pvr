@@ -577,10 +577,32 @@ VkResult pvr_BindBufferMemory2(VkDevice _device,
       VK_FROM_HANDLE(pvr_device_memory, mem, pBindInfos[i].memory);
       VK_FROM_HANDLE(pvr_buffer, buffer, pBindInfos[i].buffer);
 
+      /* Map the padding advertised by GetBufferMemoryRequirements2() too, and
+       * round up to a power of two when the memory object allows it: GTK up to
+       * 4.24.2 takes the size its buddy allocator returned as the size of the
+       * buffer and writes (and has the GPU read) past VkBuffer::size. It works
+       * on hardware that maps whole memory objects, so do the same here
+       * instead of letting those reads land on whatever VMA comes next.
+       */
+      const VkDeviceSize padded_size =
+         buffer->vk.size + PVR_BUFFER_MEMORY_PADDING_SIZE;
+      const VkDeviceSize rounded_size =
+         util_next_power_of_two64(padded_size);
+      const VkDeviceSize mem_left =
+         mem->bo->size > pBindInfos[i].memoryOffset
+            ? mem->bo->size - pBindInfos[i].memoryOffset
+            : 0;
+      VkDeviceSize map_size = buffer->vk.size;
+
+      if (rounded_size <= mem_left)
+         map_size = rounded_size;
+      else if (padded_size <= mem_left)
+         map_size = padded_size;
+
       VkResult result = pvr_bind_memory(device,
                                         mem,
                                         pBindInfos[i].memoryOffset,
-                                        buffer->vk.size,
+                                        map_size,
                                         buffer->alignment,
                                         &buffer->vma,
                                         &buffer->dev_addr);
