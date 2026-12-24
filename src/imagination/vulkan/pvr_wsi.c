@@ -80,6 +80,10 @@ VkResult pvr_wsi_init(struct pvr_physical_device *pdevice)
       return result;
 
    pdevice->wsi_device.supports_modifiers = true;
+   /* t220: phoc/Phosh only bind wl_shm (pixman renderer, no zwp_linux_dmabuf_v1). Tell the WSI
+    * common Wayland code to fall back to its CPU-copy swapchain path (wsi_wl_display sw=true)
+    * instead of failing VK_ERROR_SURFACE_LOST_KHR when no dmabuf global is advertised. */
+   pdevice->wsi_device.wl_sw_fallback = true;
    pdevice->wsi_device.can_present_on_device = pvr_can_present_on_device;
    pdevice->vk.wsi_device = &pdevice->wsi_device;
 
