@@ -43,6 +43,31 @@ pco_shader *pvr_usc_eot(pco_ctx *ctx,
                         struct pvr_eot_props *props,
                         const struct pvr_device_info *dev_info);
 
+/* Internal shaders generated while recording command buffers. With dynamic
+ * rendering each vkCmdBeginRendering() needs a load op and two end of tile
+ * shaders; without a cache they are compiled again every frame.
+ */
+struct pvr_usc_cache;
+
+/* Copy of a cached binary, owned by the caller: free() it. */
+struct pvr_usc_binary {
+   uint32_t size;
+   uint32_t temps;
+   uint8_t data[];
+};
+
+struct pvr_usc_cache *pvr_usc_cache_create(pco_ctx *ctx);
+void pvr_usc_cache_destroy(struct pvr_usc_cache *cache);
+
+struct pvr_usc_binary *
+pvr_usc_cache_get_eot(struct pvr_usc_cache *cache,
+                      struct pvr_eot_props *props,
+                      const struct pvr_device_info *dev_info);
+
+/* The shader belongs to the cache. */
+pco_shader *pvr_usc_cache_get_loadop(struct pvr_usc_cache *cache,
+                                     struct pvr_load_op *load_op);
+
 /* Transfer queue shader generation. */
 struct pvr_tq_props {};
 

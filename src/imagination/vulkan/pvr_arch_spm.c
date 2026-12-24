@@ -477,7 +477,7 @@ VkResult pvr_arch_spm_init_eot_state(
    struct pvr_pds_upload pds_eot_program;
    struct pvr_eot_props props;
    uint32_t usc_temp_count;
-   pco_shader *eot;
+   struct pvr_usc_binary *eot;
    VkResult result;
 
    pvr_dev_addr_t next_scratch_buffer_addr =
@@ -592,17 +592,20 @@ VkResult pvr_arch_spm_init_eot_state(
 
    memcpy(props.tile_buffer_addrs, tile_buffer_addrs, sizeof(tile_buffer_addrs));
 
-   eot = pvr_usc_eot(device->pdevice->pco_ctx, &props, dev_info);
-   usc_temp_count = pco_shader_data(eot)->common.temps;
+   eot = pvr_usc_cache_get_eot(device->pdevice->usc_cache, &props, dev_info);
+   if (!eot)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   usc_temp_count = eot->temps;
 
    /* TODO: Create a #define in the compiler code to replace the 16. */
    result = pvr_gpu_upload_usc(device,
-                               pco_shader_binary_data(eot),
-                               pco_shader_binary_size(eot),
+                               eot->data,
+                               eot->size,
                                16,
                                &spm_eot_state->usc_eot_program);
 
-   ralloc_free(eot);
+   free(eot);
 
    if (result != VK_SUCCESS)
       return result;
@@ -698,7 +701,7 @@ pvr_spm_setup_texture_state_words(struct pvr_device *device,
 static VkResult pvr_pds_bgnd_program_create_and_upload(
    struct pvr_device *device,
    uint32_t texture_program_data_size_in_dwords,
-   const struct pvr_bo *consts_buffer,
+   const struct pvr_suballoc_bo *consts_buffer,
    uint32_t const_shared_regs,
    struct pvr_pds_upload *pds_upload_out)
 {
@@ -711,7 +714,7 @@ static VkResult pvr_pds_bgnd_program_create_and_upload(
    pvr_csb_pack (&texture_program.texture_dma_address[0],
                  PDSINST_DOUT_FIELDS_DOUTD_SRC0,
                  doutd_src0) {
-      doutd_src0.sbase = consts_buffer->vma->dev_addr;
+      doutd_src0.sbase = consts_buffer->dev_addr;
    }
 
    pvr_csb_pack (&texture_program.texture_dma_control[0],
@@ -803,16 +806,19 @@ VkResult pvr_arch_spm_init_bgobj_state(
 
    consts_buffer_size = PVR_DW_TO_BYTES(pvr_uscgen_spm_load_data_size(&props));
 
-   result = pvr_bo_alloc(device,
-                         device->heaps.general_heap,
-                         consts_buffer_size,
-                         sizeof(uint32_t),
-                         PVR_BO_ALLOC_FLAG_CPU_MAPPED,
-                         &spm_bgobj_state->consts_buffer);
+   /* Suballocated: this runs for every vkCmdBeginRendering(). The DMA below is
+    * programmed with the size in bytes as its dword count, so leave room for
+    * what it reads past the constants.
+    */
+   result = pvr_bo_suballoc(&device->suballoc_general,
+                            consts_buffer_size * sizeof(uint32_t),
+                            pvr_get_slc_cache_line_size(&device->pdevice->dev_info),
+                            true,
+                            &spm_bgobj_state->consts_buffer);
    if (result != VK_SUCCESS)
       return result;
 
-   mem_ptr = spm_bgobj_state->consts_buffer->bo->map;
+   mem_ptr = pvr_bo_suballoc_get_map_addr(spm_bgobj_state->consts_buffer);
 
    for (unsigned u = 0; u < hw_render->tile_buffers_count; ++u) {
       unsigned tile_buffer_addr_location = pvr_uscgen_spm_buffer_data(u, true);
@@ -927,7 +933,7 @@ VkResult pvr_arch_spm_init_bgobj_state(
    return VK_SUCCESS;
 
 err_free_consts_buffer:
-   pvr_bo_free(device, spm_bgobj_state->consts_buffer);
+   pvr_bo_suballoc_free(spm_bgobj_state->consts_buffer);
 
    return result;
 }

@@ -37,6 +37,7 @@
 #include "pvr_instance.h"
 #include "pvr_macros.h"
 #include "pvr_winsys.h"
+#include "pvr_usc.h"
 #include "pvr_wsi.h"
 
 #define VK_VENDOR_ID_IMAGINATION 0x1010
@@ -91,6 +92,7 @@ void pvr_physical_device_destroy(struct vk_physical_device *vk_pdevice)
     * before freeing or that the freeing functions accept NULL pointers.
     */
 
+   pvr_usc_cache_destroy(pdevice->usc_cache);
    ralloc_free(pdevice->pco_ctx);
 
    pvr_wsi_finish(pdevice);
@@ -1329,6 +1331,12 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
                         pco_usclib_0_nir,
                         sizeof(pco_usclib_0_nir));
 
+   pdevice->usc_cache = pvr_usc_cache_create(pdevice->pco_ctx);
+   if (!pdevice->usc_cache) {
+      result = vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto err_free_pco_ctx;
+   }
+
    result = pvr_wsi_init(pdevice);
    if (result != VK_SUCCESS) {
       vk_error(instance, result);
@@ -1338,6 +1346,7 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
    return VK_SUCCESS;
 
 err_free_pco_ctx:
+   pvr_usc_cache_destroy(pdevice->usc_cache);
    ralloc_free(pdevice->pco_ctx);
 
 err_free_pipeline_cache:

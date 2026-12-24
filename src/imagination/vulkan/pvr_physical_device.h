@@ -71,6 +71,7 @@ struct pvr_physical_device {
    struct wsi_device wsi_device;
 
    pco_ctx *pco_ctx;
+   struct pvr_usc_cache *usc_cache;
 
    struct pvr_format_table formats;
 

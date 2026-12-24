@@ -590,7 +590,7 @@ static VkResult pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
    };
    uint32_t *staging_buffer;
    uint32_t usc_temp_count;
-   pco_shader *eot;
+   struct pvr_usc_binary *eot;
    VkResult result;
 
    bool has_tile_buffers = false;
@@ -614,17 +614,21 @@ static VkResult pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
          props.msaa_samples = 1;
    }
 
-   eot =
-      pvr_usc_eot(device->pdevice->pco_ctx, &props, &device->pdevice->dev_info);
-   usc_temp_count = pco_shader_data(eot)->common.temps;
+   eot = pvr_usc_cache_get_eot(device->pdevice->usc_cache,
+                               &props,
+                               &device->pdevice->dev_info);
+   if (!eot)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   usc_temp_count = eot->temps;
 
    result = pvr_cmd_buffer_upload_usc(cmd_buffer,
-                                      pco_shader_binary_data(eot),
-                                      pco_shader_binary_size(eot),
+                                      eot->data,
+                                      eot->size,
                                       4,
                                       &usc_eot_program);
 
-   ralloc_free(eot);
+   free(eot);
 
    if (result != VK_SUCCESS)
       return result;
