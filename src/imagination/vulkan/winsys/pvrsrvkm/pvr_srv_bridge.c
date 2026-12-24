@@ -2080,156 +2080,82 @@ void pvr_srv_rgx_destroy_render_context(int fd, void *render_context)
  * ui32ServerTASyncPrims/ui32Server3DSyncPrims, ui32Client3DFenceCount and hSBuffer (none of
  * those exist in the 1.13 struct); hKMHWRTDataSet takes the handle created by
  * pvr_srv_rgx_create_hwrt_dataset() directly -- no cleanup-cookie indirection, no FW address
- * (see that function's comment). What is genuinely unverified is everything INSIDE cmd_geom/
- * cmd_frag_pr/cmd_frag: see fw-api/pvr_rogue_fwif_ddk113.h PART C. This whole function refuses
- * to run unless PVR_T220_ENABLE_RENDER=1 is set, independently of DDK version selection,
- * because unlike every other bridge call ported so far this one submits a real GPU workload
- * built from an admittedly-unproven command layout. */
-/*
- * Translate 1.11's full RGXFWIF_3DREGISTERS into the 1.13 layout from
- * fw-api/pvr_rogue_fwif_ddk113.h PART C (fase 8). Shared by the 3D and PR
- * commands, which use the same struct. Field set is identical to 1.11's
- * (nothing invented); only the order and the two fields moved in from
- * 1.11's CMD3D tail (zls_stride/sls_stride) differ. See PART C for why.
- */
-static void
-ddk113_translate_3d_regs(struct ddk113_fwif_3d_regs *dst,
-                         const struct ddk111_fwif_3d_regs *src)
+ * (see that function's comment). The commands inside cmd_geom/
+ * cmd_frag_pr/cmd_frag are laid out as measured, see fw-api/pvr_rogue_fwif_ddk113.h PART C.
+ * Still gated behind PVR_T220_ENABLE_RENDER=1 while rendering is being brought up. */
+/* Mesa builds the commands 1.11-shaped; 1.13 keeps the values and moves them
+ * (fw-api/pvr_rogue_fwif_ddk113.h PART C, measured).  The registers 1.13 lacks
+ * (YUV CSC table, pixel event code, VDM sync) are at firmware-known offsets in
+ * the heap carveouts, see FWIF_*_OFFSET_BYTES in pvr_srv.h. */
+static void ddk113_cmd_ta_init(struct ddk113_fwif_cmd_ta *dst,
+                               const struct ddk111_fwif_cmd_ta *src)
 {
-   dst->isp_scissor_base = src->isp_scissor_base;
-   dst->isp_dbias_base = src->isp_dbias_base;
-   dst->isp_oclqry_base = src->isp_oclqry_base;
-   dst->isp_zlsctl = src->isp_zlsctl;
-   dst->isp_zload_store_base = src->isp_zload_store_base;
-   dst->isp_stencil_load_store_base = src->isp_stencil_load_store_base;
-   memcpy(dst->pbe_word, src->pbe_word, sizeof(dst->pbe_word));
-   dst->tpu_border_colour_table = src->tpu_border_colour_table;
-   dst->tpu_yuv_csc_table = src->tpu_yuv_csc_table;
-   memcpy(dst->pds_bgnd, src->pds_bgnd, sizeof(dst->pds_bgnd));
-   memcpy(dst->pds_pr_bgnd, src->pds_pr_bgnd, sizeof(dst->pds_pr_bgnd));
-   dst->usc_pixel_output_ctrl = src->usc_pixel_output_ctrl;
-   memcpy(dst->usc_clear_register,
-          src->usc_clear_register,
-          sizeof(dst->usc_clear_register));
-   dst->isp_bgobjdepth = src->isp_bgobjdepth;
-   dst->isp_bgobjvals = src->isp_bgobjvals;
-   dst->isp_aa = src->isp_aa;
-   dst->isp_ctl = src->isp_ctl;
-   dst->event_pixel_pds_info = src->event_pixel_pds_info;
-   dst->event_pixel_pds_code = src->event_pixel_pds_code;
-   dst->event_pixel_pds_data = src->event_pixel_pds_data;
-   /* GE8320 has BRN 49927 (common/device_info/ge8320.h): CR_TPU must not be
-    * left at zero on this core, same reasoning PART B already applies to
-    * CMD_COMPUTE's ui32TPU. src->tpu is a u64 in 1.11; 1.13's slot here is
-    * u32, same as the compute translation -- refuse rather than truncate. */
-   dst->tpu = (uint32_t)src->tpu;
-   /* dst->unknown_2c, dst->zls_stride, dst->sls_stride: no 1.11 source
-    * field maps to them (zls_stride/sls_stride live outside 1.11's 3d_regs
-    * entirely -- see PART C); left at whatever the caller already set
-    * (normally zero from the { 0 } initializer in pvr_srv_rgx_kick_render2).
-    */
+   *dst = (struct ddk113_fwif_cmd_ta){
+      .regs = {
+         .vdm_ctrl_stream_base = src->regs.vdm_ctrl_stream_base,
+         .tpu_border_colour_table = src->regs.tpu_border_colour_table,
+         .ppp_ctrl = (uint32_t)src->regs.ppp_ctrl,
+         .te_psg = (uint32_t)src->regs.te_psg,
+         .tpu = (uint32_t)src->regs.tpu,
+         .vdm_context_resume_task0_size =
+            (uint32_t)src->regs.vdm_context_resume_task0_size,
+         .pds_ctrl = (uint32_t)src->regs.pds_ctrl,
+      },
+      .flags = src->flags,
+      .partial_render_ta_3d_fence = {
+         .ufo_addr = src->partial_render_ta_3d_fence.ufo_addr,
+         .value = src->partial_render_ta_3d_fence.value,
+      },
+   };
 }
 
-/*
- * Checks dst->regs.tpu actually fits and is not silently zero when the
- * source was not, for the BRN 49927 reason in ddk113_translate_3d_regs().
- * Returns VK_SUCCESS or an error to return directly from the caller.
- */
-static VkResult
-ddk113_check_3d_tpu(const struct ddk113_fwif_cmd_3d *cmd,
-                    const struct ddk111_fwif_cmd_3d *src)
+static void ddk113_cmd_3d_init(struct ddk113_fwif_cmd_3d *dst,
+                               const struct ddk111_fwif_cmd_3d *src)
 {
-   if (src->regs.tpu > UINT32_MAX) {
-      return vk_errorf(NULL,
-                       VK_ERROR_INITIALIZATION_FAILED,
-                       "CR_TPU 0x%" PRIx64 " does not fit the 1.13 3D "
-                       "command (BRN 49927, see PART C)",
-                       (uint64_t)src->regs.tpu);
+   const struct ddk111_fwif_3d_regs *r = &src->regs;
+
+   *dst = (struct ddk113_fwif_cmd_3d){
+      .regs = {
+         .usc_pixel_output_ctrl = r->usc_pixel_output_ctrl,
+         .isp_bgobjdepth = r->isp_bgobjdepth,
+         .isp_bgobjvals = r->isp_bgobjvals,
+         .isp_aa = r->isp_aa,
+         .isp_ctl = r->isp_ctl,
+         .tpu = r->tpu,
+         .event_pixel_pds_info = r->event_pixel_pds_info,
+         .event_pixel_pds_data = r->event_pixel_pds_data,
+         .isp_scissor_base = r->isp_scissor_base,
+         .isp_dbias_base = r->isp_dbias_base,
+         .isp_oclqry_base = r->isp_oclqry_base,
+         .isp_zlsctl = r->isp_zlsctl,
+         .isp_zload_store_base = r->isp_zload_store_base,
+         .isp_stencil_load_store_base = r->isp_stencil_load_store_base,
+         .tpu_border_colour_table = r->tpu_border_colour_table,
+      },
+      .flags = src->flags,
+      .zls_stride = src->unknown_140[0],
+      .sls_stride = src->unknown_140[1],
+   };
+   memcpy(dst->regs.usc_clear_register,
+          r->usc_clear_register,
+          sizeof(dst->regs.usc_clear_register));
+   memcpy(dst->regs.pbe_word, r->pbe_word, sizeof(dst->regs.pbe_word));
+   memcpy(dst->regs.pds_bgnd, r->pds_bgnd, sizeof(dst->regs.pds_bgnd));
+   memcpy(dst->regs.pds_pr_bgnd, r->pds_pr_bgnd, sizeof(dst->regs.pds_pr_bgnd));
+}
+
+/* PVR_T220_DUMP_CMD=1: non-zero words as byte_offset:value, the same format the
+ * vendor captures are printed in, so the two can be compared directly. */
+static void ddk113_dump_cmd(const char *label, const void *cmd, size_t size)
+{
+   const uint32_t *w = cmd;
+
+   fprintf(stderr, "%s", label);
+   for (size_t i = 0; i < size / 4; i++) {
+      if (w[i])
+         fprintf(stderr, " %zu:%x", i * 4, w[i]);
    }
-   if (src->regs.tpu != 0 && cmd->regs.tpu == 0) {
-      return vk_errorf(NULL,
-                       VK_ERROR_INITIALIZATION_FAILED,
-                       "CR_TPU translated to 0 from a non-zero source on a "
-                       "BRN 49927 core; refusing rather than risk the kick "
-                       "the encargo warned about");
-   }
-   return VK_SUCCESS;
-}
-
-/*
- * PVR_T220_DUMP_CMD=1: hex-dump the translated 1.13 commands, field by
- * field, by name, before the ioctl -- so a human (Corvis/Amaro) can review
- * exactly what is about to be sent to a GPU with an unconfirmed CMDTA/CMD3D
- * layout (fw-api/pvr_rogue_fwif_ddk113.h PART C). PVR_T220_DRY_KICK=1 does
- * the same dump and then returns an error instead of calling the ioctl.
- */
-static void
-ddk113_dump_ta_regs(const struct ddk113_fwif_ta_regs *r)
-{
-   mesa_logd("    vdm_ctrl_stream_base      = 0x%016" PRIx64, r->vdm_ctrl_stream_base);
-   mesa_logd("    tpu_border_colour_table   = 0x%016" PRIx64, r->tpu_border_colour_table);
-   mesa_logd("    tpu                       = 0x%016" PRIx64, r->tpu);
-   mesa_logd("    vdm_sync_pds_data         = 0x%016" PRIx64, r->vdm_sync_pds_data);
-   mesa_logd("    ppp_ctrl                  = 0x%016" PRIx64, r->ppp_ctrl);
-   mesa_logd("    te_psg                    = 0x%016" PRIx64, r->te_psg);
-   mesa_logd("    vdm_context_resume_task0_size = 0x%016" PRIx64,
-             r->vdm_context_resume_task0_size);
-   mesa_logd("    pds_ctrl                  = 0x%016" PRIx64, r->pds_ctrl);
-}
-
-static void
-ddk113_dump_3d_regs(const struct ddk113_fwif_3d_regs *r)
-{
-   mesa_logd("    isp_scissor_base          = 0x%016" PRIx64, r->isp_scissor_base);
-   mesa_logd("    isp_dbias_base            = 0x%016" PRIx64, r->isp_dbias_base);
-   mesa_logd("    isp_oclqry_base           = 0x%016" PRIx64, r->isp_oclqry_base);
-   mesa_logd("    isp_zlsctl                = 0x%016" PRIx64, r->isp_zlsctl);
-   mesa_logd("    isp_zload_store_base      = 0x%016" PRIx64, r->isp_zload_store_base);
-   mesa_logd("    isp_stencil_load_store_base = 0x%016" PRIx64,
-             r->isp_stencil_load_store_base);
-   for (unsigned i = 0; i < 8; i++)
-      mesa_logd("    pbe_word[%u]               = 0x%016" PRIx64 " 0x%016" PRIx64,
-                i, r->pbe_word[i][0], r->pbe_word[i][1]);
-   mesa_logd("    tpu_border_colour_table   = 0x%016" PRIx64, r->tpu_border_colour_table);
-   mesa_logd("    tpu_yuv_csc_table         = 0x%016" PRIx64, r->tpu_yuv_csc_table);
-   for (unsigned i = 0; i < 3; i++)
-      mesa_logd("    pds_bgnd[%u]               = 0x%016" PRIx64, i, r->pds_bgnd[i]);
-   for (unsigned i = 0; i < 3; i++)
-      mesa_logd("    pds_pr_bgnd[%u]            = 0x%016" PRIx64, i, r->pds_pr_bgnd[i]);
-   mesa_logd("    usc_pixel_output_ctrl     = 0x%08x", r->usc_pixel_output_ctrl);
-   for (unsigned i = 0; i < 4; i++)
-      mesa_logd("    usc_clear_register[%u]     = 0x%08x", i, r->usc_clear_register[i]);
-   mesa_logd("    isp_bgobjdepth            = 0x%08x", r->isp_bgobjdepth);
-   mesa_logd("    isp_bgobjvals             = 0x%08x", r->isp_bgobjvals);
-   mesa_logd("    isp_aa                    = 0x%08x", r->isp_aa);
-   mesa_logd("    isp_ctl                   = 0x%08x", r->isp_ctl);
-   mesa_logd("    tpu (BRN 49927)           = 0x%08x", r->tpu);
-   mesa_logd("    event_pixel_pds_info      = 0x%08x", r->event_pixel_pds_info);
-   mesa_logd("    unknown_2c (reserved)     = 0x%08x", r->unknown_2c);
-   mesa_logd("    event_pixel_pds_code      = 0x%08x", r->event_pixel_pds_code);
-   mesa_logd("    event_pixel_pds_data      = 0x%08x", r->event_pixel_pds_data);
-   mesa_logd("    zls_stride                = 0x%08x", r->zls_stride);
-   mesa_logd("    sls_stride                = 0x%08x", r->sls_stride);
-}
-
-static void
-ddk113_dump_cmd_ta(const char *label, const struct ddk113_fwif_cmd_ta *c)
-{
-   mesa_logd("%s (%zu B): flags=0x%08x header1=0x%08x header2=0x%08x "
-             "header3=0x%08x",
-             label, sizeof(*c), c->flags, c->header_word1, c->header_word2,
-             c->header_word3);
-   ddk113_dump_ta_regs(&c->regs);
-}
-
-static void
-ddk113_dump_cmd_3d(const char *label, const struct ddk113_fwif_cmd_3d *c)
-{
-   mesa_logd("%s (%zu B): flags=0x%08x header1=0x%08x header2=0x%08x "
-             "header3=0x%08x",
-             label, sizeof(*c), c->flags, c->header_word1, c->header_word2,
-             c->header_word3);
-   ddk113_dump_3d_regs(&c->regs);
+   fprintf(stderr, "\n");
 }
 
 VkResult pvr_srv_rgx_kick_render2(int fd,
@@ -2290,20 +2216,8 @@ VkResult pvr_srv_rgx_kick_render2(int fd,
                        "PVR_T220_ENABLE_RENDER=1 to try it anyway");
    }
 
-   /*
-    * Translate the commands pvr_arch_srv_job_render.c built 1.11-shaped (it is
-    * not DDK-version-aware, same as pvr_arch_srv_job_compute.c -- see
-    * pvr_srv_rgx_kick_compute2 above for the precedent this follows) into the
-    * 1.13-shaped structs from fw-api/pvr_rogue_fwif_ddk113.h PART C. Unlike
-    * the compute translation, the register CONTENT on the 1.13 side is not
-    * proven: see that file for exactly what is and is not known. The TA
-    * registers carry real (if maybe mis-placed) values; the 3D registers are
-    * sent as zero because there is no field-level mapping to even attempt.
-    *
-    * A direct caller (not Mesa) may pass an already-1.13-shaped buffer of
-    * exactly the native size instead; anything else is refused rather than
-    * copied into a CCB slot of the wrong size.
-    */
+   /* Translate what pvr_arch_srv_job_render.c built 1.11-shaped. A direct caller may pass an
+    * already 1.13-shaped buffer of the exact native size instead. */
    struct ddk113_fwif_cmd_ta cmd113_ta = { 0 };
    struct ddk113_fwif_cmd_3d cmd113_pr = { 0 };
    struct ddk113_fwif_cmd_3d cmd113_frag = { 0 };
@@ -2324,18 +2238,7 @@ VkResult pvr_srv_rgx_kick_render2(int fd,
    } else {
       const struct ddk111_fwif_cmd_ta *src = (const void *)cmd_geom;
 
-      cmd113_ta.flags = src->flags;
-      cmd113_ta.regs.ppp_ctrl = src->regs.ppp_ctrl;
-      cmd113_ta.regs.te_psg = src->regs.te_psg;
-      cmd113_ta.regs.vdm_ctrl_stream_base = src->regs.vdm_ctrl_stream_base;
-      cmd113_ta.regs.tpu_border_colour_table = src->regs.tpu_border_colour_table;
-      cmd113_ta.regs.tpu = src->regs.tpu;
-      cmd113_ta.regs.vdm_context_resume_task0_size =
-         src->regs.vdm_context_resume_task0_size;
-      cmd113_ta.regs.pds_ctrl = src->regs.pds_ctrl;
-      cmd113_ta.regs.vdm_sync_pds_data = src->regs.vdm_sync_pds_data;
-      /* src->regs.tpu_yuv_csc_table has no slot, same reasoning as the
-       * compute translation above. */
+      ddk113_cmd_ta_init(&cmd113_ta, src);
    }
 
    if (kick_pr) {
@@ -2353,11 +2256,7 @@ VkResult pvr_srv_rgx_kick_render2(int fd,
          }
       } else {
          const struct ddk111_fwif_cmd_3d *src = (const void *)cmd_frag_pr;
-         cmd113_pr.flags = src->flags;
-         ddk113_translate_3d_regs(&cmd113_pr.regs, &src->regs);
-         VkResult tpu_check = ddk113_check_3d_tpu(&cmd113_pr, src);
-         if (tpu_check != VK_SUCCESS)
-            return tpu_check;
+         ddk113_cmd_3d_init(&cmd113_pr, src);
       }
    }
 
@@ -2376,11 +2275,7 @@ VkResult pvr_srv_rgx_kick_render2(int fd,
          }
       } else {
          const struct ddk111_fwif_cmd_3d *src = (const void *)cmd_frag;
-         cmd113_frag.flags = src->flags;
-         ddk113_translate_3d_regs(&cmd113_frag.regs, &src->regs);
-         VkResult tpu_check = ddk113_check_3d_tpu(&cmd113_frag, src);
-         if (tpu_check != VK_SUCCESS)
-            return tpu_check;
+         ddk113_cmd_3d_init(&cmd113_frag, src);
       }
    }
 
@@ -2456,11 +2351,11 @@ VkResult pvr_srv_rgx_kick_render2(int fd,
    };
 
    if (getenv("PVR_T220_DUMP_CMD")) {
-      ddk113_dump_cmd_ta("CMDTA", &cmd113_ta);
+      ddk113_dump_cmd("CMDTA", &cmd113_ta, sizeof(cmd113_ta));
       if (kick_pr)
-         ddk113_dump_cmd_3d("CMD3D (PR)", &cmd113_pr);
+         ddk113_dump_cmd("CMD3D_PR", &cmd113_pr, sizeof(cmd113_pr));
       if (kick_frag && cmd_frag_size)
-         ddk113_dump_cmd_3d("CMD3D (frag)", &cmd113_frag);
+         ddk113_dump_cmd("CMD3D", &cmd113_frag, sizeof(cmd113_frag));
    }
 
    if (getenv("PVR_T220_DRY_KICK")) {

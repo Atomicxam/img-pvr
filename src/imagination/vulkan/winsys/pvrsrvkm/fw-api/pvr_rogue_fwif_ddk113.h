@@ -540,219 +540,108 @@ ddk113_cdm_cmd_init_one_slot(struct ddk113_fwif_cmd_compute *cmd,
 #define DDK113_CDMCTRL_GUARD_SIZE 64U
 
 /* ========================================================================
- * PART C (fase 8) - RGXFWIF_CMDTA / RGXFWIF_CMD3D.
+ * PART C - RGXFWIF_CMDTA / RGXFWIF_CMD3D.
  *
- * MEASURED (SRVCORE/ALIGNMENTCHECK, fase 3-5; DDK113_FWIF_CMDTA_SIZE etc.
- * above): CMDTA is 80 bytes, register block at byte 16 (64 bytes left);
- * CMD3D is 320 bytes, register block also at byte 16 (304 bytes left).
- * Both totals are exact: 16 (header) + regs, no slack left over for a tail
- * of the kind 1.11 has after its own register block (hw_rt_data,
- * pr_buffers, a UFO fence...).  Fase 7 already found where that tail went
- * for CMDTA/CMD3D as a whole: RGXKICKTA3D2's bridge payload
- * (ddk113_in_rgxkickta3d2, PART of this file read straight from the
- * kernel's generated header) carries hHWRTDataSet etc. directly, so the
- * firmware command itself never needed room for them in 1.13.
+ * MEASURED on the SM-T220, 2026-12-23: every offset below was read from the
+ * commands the stock Android driver hands to RGXKickTA3D2 (bridge 130/13),
+ * captured at the ioctl boundary while changing one GL state at a time:
+ * clear colour, depth clear (0.25/0.5/1.0), stencil clear (0x5a), 2x/4x MSAA,
+ * scissor, 64x64/128x64/64x128/800x1340 targets, depth/stencil attachment,
+ * with and without a triangle.  The register order is 1.11's; what changed is
+ * that the registers whose value is a firmware-known heap offset are gone
+ * (YUV CSC table, VDM sync program, pixel event PDS code) and that the TA
+ * control words are packed to 32 bits.
  *
- * Fase 7 tried to derive the CONTENT of the two register blocks by analogy
- * with 1.11 ("1.11's order minus whatever 1.13 drops") and documented why
- * that is not safe on its own: the one register block actually measured on
- * a SM-T220 byte by byte (RGXFWIF_CMD_COMPUTE, PART B above) does not just
- * drop a register, it REORDERS: 1.11 puts cdm_ctrl_stream_base (an
- * address) fourth of four; 1.13 measured puts it second, with address-type
- * fields grouped ahead of the one 32-bit control word that is left.
+ * The first 16 bytes are CMDTA3D_SHARED (rgx_fwif_shared.h in the kernel):
+ * the HWRT data and PR buffer firmware addresses.  The kernel fills them in;
+ * user space sends zeroes.
  *
- * Fase 8 found two more, independent instances of the exact same pattern,
- * in this fork's own code for the SAME hardware registers:
- *
- *   - pvr_geom_state_stream_init() (pvr_arch_job_render.c, the modern
- *     DRM-in-tree "powervr" winsys's TA stream, a different wire format but
- *     the same TA/VDM/PPP hardware) packs CR_VDM_CTRL_STREAM_BASE and
- *     CR_TPU_BORDER_COLOUR_TABLE_VDM (both addresses) FIRST, then
- *     CR_PPP_CTRL and CR_TE_PSG (both small control words) AFTER.
- *   - pvr_frag_state_stream_init() (same file, the 3D stream) packs all six
- *     ISP address registers (isp_scissor_base .. isp_stencil_load_base),
- *     then PBE/TPU border colour/PDS background (also addresses), and only
- *     THEN the 32-bit control words (usc_pixel_output_ctrl,
- *     isp_bgobjdepth/vals/aa/ctl, event_pixel_pds_info/data).
- *
- * Three independent sources (one of them a hardware measurement) agree:
- * 1.13-and-newer groups address-type registers first and small control
- * words last, the opposite of 1.11's order. ddk113_fwif_ta_regs and
- * ddk113_fwif_3d_regs below apply that grouping. This is [DERIVADO]:
- * reasoned from cross-version/cross-architecture analogy that converges
- * from three directions, not read byte-by-byte from a 1.13 binary. It is a
- * real improvement over fase 7's SUPUESTO (which kept 1.11's order and
- * admitted it was argued only by arithmetic), but it is still not proof.
-*
- * [DERIVADO, NO CONFIRMADO] -- Corvis's own words reviewing this draft, and
- * right to say it: the modern stream's order is defined by a DIFFERENT
- * kernel ABI (the DRM-in-tree "powervr" winsys), not DDK 1.13. The
- * CMD_COMPUTE byte-8 result IS [VERIFICADO] on real hardware; the other two
- * "sources" above are the SAME fork's own code for the same hardware
- * registers under a different wire protocol, which is a reasonable prior,
- * not evidence about 1.13's actual byte layout. That the arithmetic closes
- * does not fix the order either -- it only fixes the total size.
- *
- * Fase 8 also went one level further up vulkan.mt6765.so's call chain (past
- * RGXKickTA, into its caller at offset 0x67800) looking for direct [UM]
- * writes into an actual CMD3D buffer, and found something -- but it is
- * AMBIGUOUS, not confirmation: a function there memcpy()s exactly 320 bytes
- * (sizeof CMD3D) between two pointer fields, then writes a 32-bit value at
- * absolute offset 0x40 and eight 16-byte slots at absolute offsets
- * 0x78..0xe8 into the destination (which, if that pointer really is byte 0
- * of a 1.13 CMD3D, would be regs-relative 0x30 and 0x68..0xd8 -- NEITHER
- * matches where this layout puts a lone 32-bit field or the PBE block).
- * Elsewhere in the same function the "previous" buffer gets writes at
- * absolute 0x100/0x110 sourced from an offset (0x508) that is nowhere near
- * a 320-byte struct, which means the 320-byte memcpy'd region may well be
- * the FIRST 320 bytes of a BIGGER vendor-internal wrapper struct, not CMD3D
- * starting at byte 0 at all. Written up in full in
- * proyectos/t220-gpu/FASE8-codigo-20261223.md section on "rastreo en
- * vulkan.mt6765.so"; not acted on here because it raises more questions
- * than it answers about which pointer is actually CMD3D's byte 0.
- *
- * Net effect: treat every offset below as a hypothesis to be tested with
- * PVR_T220_DUMP_CMD=1 and the device tools in entrega8/android/
- * (srvspy.so/gles_probe/analiza.py), not as settled. PVR_T220_ENABLE_RENDER=1
- * stays required for exactly this reason.
- *
- * ddk113_fwif_ta_regs (64 B): 1.11's 9 TA registers minus
- * tpu_yuv_csc_table (the same register PART B proved 1.13 drops from the
- * analogous compute block: 72 - 8 = 64, exact), reordered addresses-first:
- * vdm_ctrl_stream_base, tpu_border_colour_table, tpu, vdm_sync_pds_data,
- * then ppp_ctrl, te_psg, vdm_context_resume_task0_size, pds_ctrl.
- *
- * ddk113_fwif_3d_regs (304 B): this is the new result of fase 8. Fase 7
- * could not even close the SIZE with "1.11 minus a register" (296 - 8 =
- * 288, not 304: 1.13 needs MORE room here, not less). The fix is not to
- * drop a register, it is to notice that 1.11's cmd_3d tail (flags,
- * hw_rt_data, pr_buffers, and two fields the 1.11 header guesses are
- * zls_stride/sls_stride) has NO equivalent space in 1.13's CMD3D (320 =
- * 16 + 304 exactly, same "no slack" argument as CMDTA above) -- and
- * pvr_frag_state_stream_init(), completely independently, confirms by name
- * that zls_stride/sls_stride are real registers that belong at the very
- * end of the stream. Moving those two 32-bit fields INTO the register
- * block, at the end, closes the size exactly: 296 (1.11's full 3d_regs,
- * nothing dropped this time) + 4 + 4 = 304. Field set: identical to 1.11's
- * (tpu_yuv_csc_table is KEPT here -- dropping it would make the size 288,
- * worse, not better), reordered addresses-first using the same grouping as
- * pvr_frag_state_stream_init, with zls_stride/sls_stride appended at the
- * end to match where the modern stream writes them.
- *
- * What could still be wrong: if 1.13 uses three 64-bit PBE words per render
- * target instead of 1.11's two (the 1.11 header's own comment says "two...
- * three in 1.17"), this layout's size stops closing. There is no 1.13-
- * specific evidence either way; two was kept because it is the form 1.11
- * actually measured, not because it is proven for 1.13.
- *
- * The 16-byte header ahead of both register blocks: 1.11 puts flags AFTER
- * the register block; 1.13 measurably puts the register block at byte 16,
- * i.e. something 16 bytes long comes first. header_word0 = flags (moved to
- * the front) is a somewhat better-supported guess than fase 7's version of
- * it, for the same "control info moves earlier" reason the register blocks
- * do -- still [SUPUESTO], not measured. header_word1..3 are undocumented in
- * either direction and are left as plain reserved words.
- *
- * CR_TPU in the 3D block matters specifically on this core: GE8320 has BRN
- * 49927 (src/imagination/common/device_info/ge8320.h), the same erratum
- * PART B already has to handle for CMD_COMPUTE (see the ui32TPU comment
- * there, and pvr_srv_bridge.c's existing "Mesa always sends CR_TPU for it"
- * note on the compute translation). With fase 7's entirely-zeroed CMD3D
- * regs, CR_TPU for 3D was unconditionally 0 -- the layout below gives it a
- * named slot so pvr_srv_rgx_kick_render2() can carry the real value through
- * and refuse (not truncate) if it does not fit, the same pattern already
- * used for compute.
- *
- * The only way to actually settle any of this for real is the same
- * one-byte-at-a-time probing probe/pvralign and probe/pvrkick used to find
- * CMD_COMPUTE's byte 8, this time on CMDTA/CMD3D -- NOT attempted here,
- * there is no tablet in this session. The caller
- * (pvr_arch_srv_job_render.c, PVR_PER_ARCH(srv_winsys_render_submit))
- * refuses to build or send either of these unless
- * PVR_T220_ENABLE_RENDER=1 is set, for exactly this reason.
- */
+ * Marked "not seen": always zero in the captures, placed by 1.11's order.
+ * ======================================================================== */
+struct ddk113_fwif_cmd_ta3d_shared {
+   uint32_t hw_rt_data;
+   uint32_t pr_buffers[3];
+};
+
 struct ddk113_fwif_ta_regs {
    uint64_t vdm_ctrl_stream_base;
    uint64_t tpu_border_colour_table;
-   uint64_t tpu;
-   uint64_t vdm_sync_pds_data;
-   uint64_t ppp_ctrl;
-   uint64_t te_psg;
-   uint64_t vdm_context_resume_task0_size;
-   uint64_t pds_ctrl;
+   uint32_t ppp_ctrl;
+   uint32_t te_psg;
+   uint32_t tpu;
+   uint32_t vdm_context_resume_task0_size;
+   uint32_t pds_ctrl;
+   uint32_t unknown_24; /* not seen */
 };
 
 struct ddk113_fwif_cmd_ta {
-   uint32_t flags;        /* [SUPUESTO], see PART C comment above */
-   uint32_t header_word1; /* [SUPUESTO] reserved/unidentified */
-   uint32_t header_word2; /* [SUPUESTO] reserved/unidentified */
-   uint32_t header_word3; /* [SUPUESTO] reserved/unidentified */
+   struct ddk113_fwif_cmd_ta3d_shared shared;
    struct ddk113_fwif_ta_regs regs;
+   uint32_t flags; /* FIRSTKICK | LASTKICK; the vendor adds bit 20 when it draws */
+   uint32_t unknown_3c[2]; /* not seen */
+   struct {
+      uint32_t ufo_addr;
+      uint32_t value;
+   } partial_render_ta_3d_fence;
+   uint32_t unknown_4c; /* not seen */
 };
 
 struct ddk113_fwif_3d_regs {
-   uint64_t isp_scissor_base;
-   uint64_t isp_dbias_base;
-   uint64_t isp_oclqry_base;
-   uint64_t isp_zlsctl;
-   uint64_t isp_zload_store_base;
-   uint64_t isp_stencil_load_store_base;
-   uint64_t pbe_word[8][2];
-   uint64_t tpu_border_colour_table;
-   uint64_t tpu_yuv_csc_table;
-   uint64_t pds_bgnd[3];
-   uint64_t pds_pr_bgnd[3];
    uint32_t usc_pixel_output_ctrl;
    uint32_t usc_clear_register[4];
    uint32_t isp_bgobjdepth;
    uint32_t isp_bgobjvals;
    uint32_t isp_aa;
    uint32_t isp_ctl;
-   uint32_t tpu; /* BRN 49927: must not be left rejected or zero, see above */
+   uint32_t tpu;
    uint32_t event_pixel_pds_info;
-   uint32_t unknown_2c; /* [SUPUESTO] unidentified, kept as 1.11 does */
-   uint32_t event_pixel_pds_code;
+   uint32_t unknown_2c; /* not seen */
    uint32_t event_pixel_pds_data;
-   /* New in this layout vs. 1.11: moved in from 1.11's CMD3D tail, which
-    * 1.13 has no room for (see PART C comment). Confirmed by name (not by
-    * offset) in pvr_frag_state_stream_init(). */
-   uint32_t zls_stride;
-   uint32_t sls_stride;
+   uint32_t unknown_34; /* padding, not seen */
+   uint64_t isp_scissor_base;
+   uint64_t isp_dbias_base;
+   uint64_t isp_oclqry_base; /* not seen */
+   uint64_t isp_zlsctl;
+   uint64_t isp_zload_store_base;
+   uint64_t isp_stencil_load_store_base;
+   uint64_t pbe_word[8][2]; /* only target 0 seen */
+   uint64_t tpu_border_colour_table;
+   uint64_t pds_bgnd[3];
+   uint64_t pds_pr_bgnd[3];
 };
 
 struct ddk113_fwif_cmd_3d {
-   uint32_t flags;        /* [SUPUESTO], see PART C comment above */
-   uint32_t header_word1; /* [SUPUESTO] reserved/unidentified */
-   uint32_t header_word2; /* [SUPUESTO] reserved/unidentified */
-   uint32_t header_word3; /* [SUPUESTO] reserved/unidentified */
+   struct ddk113_fwif_cmd_ta3d_shared shared;
    struct ddk113_fwif_3d_regs regs;
+   uint32_t flags; /* 0x180 with a depth/stencil attachment, as in 1.17 */
+   uint32_t unknown_134; /* not seen */
+   uint32_t zls_stride; /* not seen */
+   uint32_t sls_stride; /* not seen */
 };
 
+#define DDK113_AT(type, field, off) \
+   _Static_assert(offsetof(struct type, field) == (off), #type "." #field)
 _Static_assert(sizeof(struct ddk113_fwif_cmd_ta) == DDK113_FWIF_CMDTA_SIZE,
                "CMDTA size");
-_Static_assert(offsetof(struct ddk113_fwif_cmd_ta, regs)
-                  == DDK113_FWIF_CMDTA_REGS_OFFSET,
-               "CMDTA regs offset");
-_Static_assert(sizeof(struct ddk113_fwif_ta_regs) == 64U, "CMDTA regs size");
-_Static_assert(offsetof(struct ddk113_fwif_ta_regs, tpu) == 16U,
-               "CMDTA regs: addresses grouped first (DERIVADO, see comment)");
-_Static_assert(offsetof(struct ddk113_fwif_ta_regs, ppp_ctrl) == 32U,
-               "CMDTA regs: control words start after the 4 addresses");
-
 _Static_assert(sizeof(struct ddk113_fwif_cmd_3d) == DDK113_FWIF_CMD3D_SIZE,
                "CMD3D size");
-_Static_assert(offsetof(struct ddk113_fwif_cmd_3d, regs)
-                  == DDK113_FWIF_CMD3D_REGS_OFFSET,
-               "CMD3D regs offset");
-_Static_assert(sizeof(struct ddk113_fwif_3d_regs) == 304U, "CMD3D regs size");
-_Static_assert(offsetof(struct ddk113_fwif_3d_regs, pbe_word) == 48U,
-               "CMD3D regs: 6 ISP address registers first (DERIVADO)");
-_Static_assert(offsetof(struct ddk113_fwif_3d_regs, usc_pixel_output_ctrl)
-                  == 240U,
-               "CMD3D regs: control words start after the address group");
-_Static_assert(offsetof(struct ddk113_fwif_3d_regs, zls_stride) == 296U,
-               "CMD3D regs: zls_stride/sls_stride moved in at the end "
-               "(fase 8, see PART C comment) -- this is the field that "
-               "fase 7 could not place anywhere");
+DDK113_AT(ddk113_fwif_cmd_ta, regs, DDK113_FWIF_CMDTA_REGS_OFFSET);
+DDK113_AT(ddk113_fwif_cmd_3d, regs, DDK113_FWIF_CMD3D_REGS_OFFSET);
+DDK113_AT(ddk113_fwif_cmd_ta, regs.ppp_ctrl, 32U);
+DDK113_AT(ddk113_fwif_cmd_ta, regs.pds_ctrl, 48U);
+DDK113_AT(ddk113_fwif_cmd_ta, flags, 56U);
+DDK113_AT(ddk113_fwif_cmd_ta, partial_render_ta_3d_fence, 68U);
+DDK113_AT(ddk113_fwif_cmd_3d, regs.usc_clear_register, 20U);
+DDK113_AT(ddk113_fwif_cmd_3d, regs.isp_bgobjdepth, 36U);
+DDK113_AT(ddk113_fwif_cmd_3d, regs.isp_ctl, 48U);
+DDK113_AT(ddk113_fwif_cmd_3d, regs.event_pixel_pds_data, 64U);
+DDK113_AT(ddk113_fwif_cmd_3d, regs.isp_scissor_base, 72U);
+DDK113_AT(ddk113_fwif_cmd_3d, regs.isp_zlsctl, 96U);
+DDK113_AT(ddk113_fwif_cmd_3d, regs.pbe_word, 120U);
+DDK113_AT(ddk113_fwif_cmd_3d, regs.tpu_border_colour_table, 248U);
+DDK113_AT(ddk113_fwif_cmd_3d, regs.pds_bgnd, 256U);
+DDK113_AT(ddk113_fwif_cmd_3d, regs.pds_pr_bgnd, 280U);
+DDK113_AT(ddk113_fwif_cmd_3d, flags, 304U);
+#undef DDK113_AT
 
 #endif /* PVR_ROGUE_FWIF_DDK113_H */

@@ -28,6 +28,7 @@
 #include <pthread.h>
 #include <vulkan/vulkan.h>
 
+#include "pvr_srv_bridge_sel.h"
 #include "pvr_srv_sync.h"
 #include "pvr_srv_sync_prim.h"
 #include "pvr_winsys.h"
@@ -54,11 +55,19 @@
 /* XCLIPSE: DDK 1.11 takes these addresses in every command instead of at firmware-known offsets,
  * and a PDS or USC address of 0 reads as "no program", so nothing sits at offset 0. */
 #define FWIF_PDS_HEAP_TOTAL_BYTES 4096
-#define FWIF_PDS_HEAP_VDM_SYNC_OFFSET_BYTES 256
+#if PVR_SRV_DDK_VERSION == 113
+/* 1.13 is back to firmware-known offsets, the same as 1.17. Read from the vendor driver's
+ * "PDS/USC/General Static Memory" pages on the SM-T220: VDM sync data at 0 and its code at 32,
+ * EOT at 128, USC NOP at 0, CSC table at 128. */
+#   define FWIF_PDS_HEAP_VDM_SYNC_OFFSET_BYTES 0
+#   define FWIF_USC_HEAP_VDM_SYNC_OFFSET_BYTES 0
+#else
+#   define FWIF_PDS_HEAP_VDM_SYNC_OFFSET_BYTES 256
+#   define FWIF_USC_HEAP_VDM_SYNC_OFFSET_BYTES 256
+#endif
 #define FWIF_PDS_HEAP_EOT_OFFSET_BYTES 128
 #define FWIF_GENERAL_HEAP_TOTAL_BYTES 4096
 #define FWIF_USC_HEAP_TOTAL_BYTES 4096
-#define FWIF_USC_HEAP_VDM_SYNC_OFFSET_BYTES 256
 #define FWIF_GENERAL_HEAP_YUV_CSC_OFFSET_BYTES 128U
 
 /*******************************************
