@@ -107,6 +107,7 @@ common_per_arch_files += files(
   'pvr_arch_job_render.c',
   'pvr_arch_job_transfer.c',
   'pvr_arch_mrt.c',
+  'pvr_pipeline_cache.c',
   'pvr_arch_queue.c',
   'pvr_arch_query_compute.c',
   'pvr_arch_sampler.c',
