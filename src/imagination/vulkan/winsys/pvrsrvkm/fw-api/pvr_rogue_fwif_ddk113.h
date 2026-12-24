@@ -642,6 +642,45 @@ DDK113_AT(ddk113_fwif_cmd_3d, regs.tpu_border_colour_table, 248U);
 DDK113_AT(ddk113_fwif_cmd_3d, regs.pds_bgnd, 256U);
 DDK113_AT(ddk113_fwif_cmd_3d, regs.pds_pr_bgnd, 280U);
 DDK113_AT(ddk113_fwif_cmd_3d, flags, 304U);
+
+/* RGXFWIF_CMDTRANSFER, measured the same way through bridge 128/3 (blits, scaled and offset
+ * blits, glCopyTexSubImage2D, glGenerateMipmap with two targets per job, 64x64 to 800x1340).
+ * 1.17's register order with two PBE words per target; nothing here is filled by the kernel. */
+struct ddk113_fwif_transfer_regs {
+   uint32_t isp_bgobjvals;
+   uint32_t usc_pixel_output_ctrl;
+   uint32_t usc_clear_register[4]; /* not seen */
+   uint32_t isp_mtile_size;
+   uint32_t isp_render_origin;
+   uint32_t isp_ctl;
+   uint32_t isp_aa; /* not seen */
+   uint32_t event_pixel_pds_info;
+   uint32_t event_pixel_pds_code;
+   uint32_t event_pixel_pds_data;
+   uint32_t isp_render;
+   uint32_t isp_rgn; /* not seen */
+   uint32_t unknown_3c; /* padding, not seen */
+   uint64_t pds_bgnd0_base;
+   uint64_t pds_bgnd1_base;
+   uint64_t pds_bgnd3_sizeinfo;
+   uint64_t isp_mtile_base; /* not seen */
+   uint64_t pbe_wordx_mrty[3 * 2];
+};
+
+struct ddk113_fwif_cmd_transfer {
+   struct ddk113_fwif_transfer_regs regs;
+   uint32_t flags; /* not seen */
+   uint32_t padding;
+};
+
+_Static_assert(sizeof(struct ddk113_fwif_cmd_transfer) == DDK113_FWIF_CMDTRANSFER_SIZE,
+               "CMDTRANSFER size");
+DDK113_AT(ddk113_fwif_cmd_transfer, regs.isp_mtile_size, 24U);
+DDK113_AT(ddk113_fwif_cmd_transfer, regs.event_pixel_pds_code, 44U);
+DDK113_AT(ddk113_fwif_cmd_transfer, regs.isp_render, 52U);
+DDK113_AT(ddk113_fwif_cmd_transfer, regs.pds_bgnd0_base, 64U);
+DDK113_AT(ddk113_fwif_cmd_transfer, regs.pds_bgnd3_sizeinfo, 80U);
+DDK113_AT(ddk113_fwif_cmd_transfer, regs.pbe_wordx_mrty, 96U);
 #undef DDK113_AT
 
 #endif /* PVR_ROGUE_FWIF_DDK113_H */

@@ -924,6 +924,61 @@ void pvr_srv_rgx_destroy_transfer_context(int fd, void *transfer_context)
 }
 
 /* 1.11 takes client fences per prepare too (none here) and a cache-op sequence number. */
+/* PVR_T220_DUMP_CMD=1: non-zero words as byte_offset:value, the same format the
+ * vendor captures are printed in, so the two can be compared directly. */
+static void ddk113_dump_cmd(const char *label, const void *cmd, size_t size)
+{
+   const uint32_t *w = cmd;
+
+   fprintf(stderr, "%s", label);
+   for (size_t i = 0; i < size / 4; i++) {
+      if (w[i])
+         fprintf(stderr, " %zu:%x", i * 4, w[i]);
+   }
+   fprintf(stderr, "\n");
+}
+
+#if PVR_SRV_DDK_VERSION == 113
+/* 1.11 to 1.13, see struct ddk113_fwif_cmd_transfer. Mesa packs two PBE words per target
+ * (ROGUE_NUM_PBESTATE_REG_WORDS_FOR_TRANSFER), so the last three slots are never used. */
+static bool ddk113_cmd_transfer_init(struct ddk113_fwif_cmd_transfer *dst,
+                                     const struct ddk111_fwif_cmd_transfer *src)
+{
+   const struct ddk111_fwif_transfer_regs *r = &src->regs;
+
+   if (r->pbe_wordx_mrty[6] || r->pbe_wordx_mrty[7] || r->pbe_wordx_mrty[8] ||
+       r->isp_render > UINT32_MAX)
+      return false;
+
+   *dst = (struct ddk113_fwif_cmd_transfer){
+      .regs = {
+         .isp_bgobjvals = r->isp_bgobjvals,
+         .usc_pixel_output_ctrl = r->usc_pixel_output_ctrl,
+         .usc_clear_register = { r->usc_clear_register0,
+                                 r->usc_clear_register1,
+                                 r->usc_clear_register2,
+                                 r->usc_clear_register3 },
+         .isp_mtile_size = r->isp_mtile_size,
+         .isp_render_origin = r->isp_render_origin,
+         .isp_ctl = r->isp_ctl,
+         .isp_aa = r->isp_aa,
+         .event_pixel_pds_info = r->event_pixel_pds_info,
+         .event_pixel_pds_code = r->event_pixel_pds_code,
+         .event_pixel_pds_data = r->event_pixel_pds_data,
+         .isp_render = (uint32_t)r->isp_render,
+         .pds_bgnd0_base = r->pds_bgnd0_base,
+         .pds_bgnd1_base = r->pds_bgnd1_base,
+         .pds_bgnd3_sizeinfo = r->pds_bgnd3_sizeinfo,
+         .isp_mtile_base = r->isp_mtile_base,
+      },
+      .flags = src->flags,
+   };
+   memcpy(dst->regs.pbe_wordx_mrty, r->pbe_wordx_mrty, sizeof(dst->regs.pbe_wordx_mrty));
+
+   return true;
+}
+#endif
+
 VkResult pvr_srv_rgx_submit_transfer2(int fd,
                                       void *transfer_context,
                                       uint32_t prepare_count,
@@ -945,9 +1000,12 @@ VkResult pvr_srv_rgx_submit_transfer2(int fd,
                                       int32_t *const update_fence_2d_out,
                                       int32_t *const update_fence_3d_out)
 {
-#if PVR_SRV_DDK_VERSION != 111
-   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
-   return PVR_SRV_UNPORTED("RGXTQ SubmitTransfer");
+#if PVR_SRV_DDK_VERSION == 113
+   if (!getenv("PVR_T220_ENABLE_RENDER")) {
+      return vk_errorf(NULL,
+                       VK_ERROR_FEATURE_NOT_PRESENT,
+                       "RGXTQ SubmitTransfer2 is gated; set PVR_T220_ENABLE_RENDER=1");
+   }
 #endif
    VkResult vk_result = VK_SUCCESS;
    uint32_t *fence_counts = calloc(prepare_count, sizeof(uint32_t));
@@ -959,7 +1017,15 @@ VkResult pvr_srv_rgx_submit_transfer2(int fd,
    uint64_t **blocks = calloc(prepare_count, sizeof(uint64_t *));
    uint64_t *pmrs = widen(sync_pmrs, sync_pmr_count);
 
+#if PVR_SRV_DDK_VERSION == 113
+   struct ddk113_fwif_cmd_transfer *cmds113 = calloc(prepare_count, sizeof(*cmds113));
+   uint32_t *sizes113 = calloc(prepare_count, sizeof(uint32_t));
+#endif
+
    if (!fence_counts || !null_ptrs || !update_blocks || !update_offsets ||
+#if PVR_SRV_DDK_VERSION == 113
+       !cmds113 || !sizes113 ||
+#endif
        !update_values || !commands || !blocks || (sync_pmr_count && !pmrs)) {
       vk_result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
       goto out_free;
@@ -974,9 +1040,61 @@ VkResult pvr_srv_rgx_submit_transfer2(int fd,
       update_blocks[i] = h64(blocks[i]);
       update_offsets[i] = h64(update_sync_offset[i]);
       update_values[i] = h64(update_value[i]);
+#if PVR_SRV_DDK_VERSION == 113
+      if (cmd_size[i] != sizeof(struct ddk111_fwif_cmd_transfer) ||
+          !ddk113_cmd_transfer_init(&cmds113[i], (const void *)fw_command[i])) {
+         vk_result = vk_errorf(NULL,
+                               VK_ERROR_INITIALIZATION_FAILED,
+                               "transfer command %u does not fit the 1.13 layout",
+                               i);
+         goto out_free;
+      }
+      commands[i] = h64(&cmds113[i]);
+      sizes113[i] = sizeof(cmds113[i]);
+      if (getenv("PVR_T220_DUMP_CMD"))
+         ddk113_dump_cmd("CMDTRANSFER", &cmds113[i], sizeof(cmds113[i]));
+#else
       commands[i] = h64(fw_command[i]);
+#endif
    }
 
+#if PVR_SRV_DDK_VERSION == 113
+   if (getenv("PVR_T220_DRY_KICK")) {
+      vk_result = vk_errorf(NULL, VK_ERROR_FEATURE_NOT_PRESENT, "PVR_T220_DRY_KICK=1");
+      goto out_free;
+   }
+
+   struct ddk113_in_rgxsubmittransfer2 in = {
+      .hTransferContext = h64(transfer_context),
+      .ui32PrepareCount = prepare_count,
+      .pui32ClientUpdateCount = h64(client_update_count),
+      .phUpdateUFOSyncPrimBlock = h64(update_blocks),
+      .pui32UpdateSyncOffset = h64(update_offsets),
+      .pui32UpdateValue = h64(update_values),
+      .hCheckFenceFD = check_fence,
+      .h2DUpdateTimeline = update_timeline_2d,
+      .h3DUpdateTimeline = update_timeline_3d,
+      .puiUpdateFenceName = h64(update_fence_name),
+      .pui32CommandSize = h64(sizes113),
+      .pui8FWCommand = h64(commands),
+      .pui32TQPrepareFlags = h64(tq_prepare_flags),
+      .ui32ExtJobRef = ext_job_ref,
+      .ui32SyncPMRCount = sync_pmr_count,
+      .pui32SyncPMRFlags = h64(sync_pmr_flags),
+      .phSyncPMRs = h64(pmrs),
+   };
+   struct ddk113_out_rgxsubmittransfer2 out = {
+      .h2DUpdateFence = -1,
+      .h3DUpdateFence = -1,
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_RGXTQ,
+                     PVR_SRV_FN_RGXTQ_SUBMITTRANSFER2,
+                     &in,
+                     &out);
+#else
    /* The v1 bridge: the "2" variants are only built without SUPPORT_SERVER_SYNC_IMPL, which
     * this kernel has. No server syncs are passed (all counts 0). */
    struct ddk111_in_rgxsubmittransfer in = {
@@ -1015,6 +1133,7 @@ VkResult pvr_srv_rgx_submit_transfer2(int fd,
                      DDK111_BRIDGE_RGXTQ_RGXSUBMITTRANSFER,
                      &in,
                      &out);
+#endif
    if (result || out.eError != PVR_SRV_OK) {
       /* There is no 'retry' VkResult, so treat it as VK_NOT_READY instead. */
       if (result == PVR_SRV_ERROR_RETRY || out.eError == PVR_SRV_ERROR_RETRY)
@@ -1036,6 +1155,10 @@ out_free:
    for (uint32_t i = 0; blocks && i < prepare_count; i++)
       free(blocks[i]);
    free(blocks);
+#if PVR_SRV_DDK_VERSION == 113
+   free(cmds113);
+   free(sizes113);
+#endif
    free(commands);
    free(update_values);
    free(update_offsets);
@@ -2142,20 +2265,6 @@ static void ddk113_cmd_3d_init(struct ddk113_fwif_cmd_3d *dst,
    memcpy(dst->regs.pbe_word, r->pbe_word, sizeof(dst->regs.pbe_word));
    memcpy(dst->regs.pds_bgnd, r->pds_bgnd, sizeof(dst->regs.pds_bgnd));
    memcpy(dst->regs.pds_pr_bgnd, r->pds_pr_bgnd, sizeof(dst->regs.pds_pr_bgnd));
-}
-
-/* PVR_T220_DUMP_CMD=1: non-zero words as byte_offset:value, the same format the
- * vendor captures are printed in, so the two can be compared directly. */
-static void ddk113_dump_cmd(const char *label, const void *cmd, size_t size)
-{
-   const uint32_t *w = cmd;
-
-   fprintf(stderr, "%s", label);
-   for (size_t i = 0; i < size / 4; i++) {
-      if (w[i])
-         fprintf(stderr, " %zu:%x", i * 4, w[i]);
-   }
-   fprintf(stderr, "\n");
 }
 
 VkResult pvr_srv_rgx_kick_render2(int fd,
