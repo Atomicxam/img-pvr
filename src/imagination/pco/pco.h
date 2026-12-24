@@ -56,6 +56,24 @@ pco_data *pco_shader_data(pco_shader *shader);
 unsigned pco_shader_binary_size(pco_shader *shader);
 const void *pco_shader_binary_data(pco_shader *shader);
 
+/** Reconstructs a minimal pco_shader from a pipeline cache entry: a binary
+ * and compiler data, nothing else (no NIR, no IR). Good enough for
+ * pco_shader_binary_data()/_size() and pco_shader_data(), which is all the
+ * driver needs once a pipeline cache hit skips recompilation -- see
+ * src/imagination/vulkan/pvr_pipeline_cache.h for the design.
+ *
+ * `data` is copied by value (its pointer members, if any, are the caller's
+ * problem exactly as with any other pco_data); `binary_data`/`binary_size`
+ * are copied into a buffer owned by the returned shader (parented to
+ * `mem_ctx`).
+ */
+pco_shader *pco_shader_import(pco_ctx *ctx,
+                              mesa_shader_stage stage,
+                              const pco_data *data,
+                              const void *binary_data,
+                              unsigned binary_size,
+                              void *mem_ctx);
+
 void pco_validate_shader(pco_shader *shader, const char *when);
 
 void pco_print_shader_stats(pco_shader *shader, FILE *fp);
