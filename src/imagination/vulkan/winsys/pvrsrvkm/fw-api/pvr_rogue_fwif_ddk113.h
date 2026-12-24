@@ -583,6 +583,38 @@ ddk113_cdm_cmd_init_one_slot(struct ddk113_fwif_cmd_compute *cmd,
  * from three directions, not read byte-by-byte from a 1.13 binary. It is a
  * real improvement over fase 7's SUPUESTO (which kept 1.11's order and
  * admitted it was argued only by arithmetic), but it is still not proof.
+*
+ * [DERIVADO, NO CONFIRMADO] -- Corvis's own words reviewing this draft, and
+ * right to say it: the modern stream's order is defined by a DIFFERENT
+ * kernel ABI (the DRM-in-tree "powervr" winsys), not DDK 1.13. The
+ * CMD_COMPUTE byte-8 result IS [VERIFICADO] on real hardware; the other two
+ * "sources" above are the SAME fork's own code for the same hardware
+ * registers under a different wire protocol, which is a reasonable prior,
+ * not evidence about 1.13's actual byte layout. That the arithmetic closes
+ * does not fix the order either -- it only fixes the total size.
+ *
+ * Fase 8 also went one level further up vulkan.mt6765.so's call chain (past
+ * RGXKickTA, into its caller at offset 0x67800) looking for direct [UM]
+ * writes into an actual CMD3D buffer, and found something -- but it is
+ * AMBIGUOUS, not confirmation: a function there memcpy()s exactly 320 bytes
+ * (sizeof CMD3D) between two pointer fields, then writes a 32-bit value at
+ * absolute offset 0x40 and eight 16-byte slots at absolute offsets
+ * 0x78..0xe8 into the destination (which, if that pointer really is byte 0
+ * of a 1.13 CMD3D, would be regs-relative 0x30 and 0x68..0xd8 -- NEITHER
+ * matches where this layout puts a lone 32-bit field or the PBE block).
+ * Elsewhere in the same function the "previous" buffer gets writes at
+ * absolute 0x100/0x110 sourced from an offset (0x508) that is nowhere near
+ * a 320-byte struct, which means the 320-byte memcpy'd region may well be
+ * the FIRST 320 bytes of a BIGGER vendor-internal wrapper struct, not CMD3D
+ * starting at byte 0 at all. Written up in full in
+ * proyectos/t220-gpu/FASE8-codigo-20261223.md section on "rastreo en
+ * vulkan.mt6765.so"; not acted on here because it raises more questions
+ * than it answers about which pointer is actually CMD3D's byte 0.
+ *
+ * Net effect: treat every offset below as a hypothesis to be tested with
+ * PVR_T220_DUMP_CMD=1 and the device tools in entrega8/android/
+ * (srvspy.so/gles_probe/analiza.py), not as settled. PVR_T220_ENABLE_RENDER=1
+ * stays required for exactly this reason.
  *
  * ddk113_fwif_ta_regs (64 B): 1.11's 9 TA registers minus
  * tpu_yuv_csc_table (the same register PART B proved 1.13 drops from the
