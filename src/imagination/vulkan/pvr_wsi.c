@@ -84,6 +84,8 @@ VkResult pvr_wsi_init(struct pvr_physical_device *pdevice)
     * common Wayland code to fall back to its CPU-copy swapchain path (wsi_wl_display sw=true)
     * instead of failing VK_ERROR_SURFACE_LOST_KHR when no dmabuf global is advertised. */
    pdevice->wsi_device.wl_sw_fallback = true;
+   /* pvrsrvkm on 4.19: no DMA_BUF_IOCTL_IMPORT_SYNC_FILE and no syncobj timelines. */
+   pdevice->wsi_device.wait_before_present = true;
    pdevice->wsi_device.can_present_on_device = pvr_can_present_on_device;
    pdevice->vk.wsi_device = &pdevice->wsi_device;
 

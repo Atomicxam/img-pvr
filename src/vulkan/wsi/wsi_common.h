@@ -92,6 +92,11 @@ struct wsi_device {
 
    bool supports_protected[VK_ICD_WSI_PLATFORM_MAX];
 
+   /* Nothing carries the rendering fence to the consumer of the image (no
+    * implicit sync on the dma-buf, no explicit sync): wait for it here.
+    */
+   bool wait_before_present;
+
    bool supports_modifiers;
    uint32_t maxImageDimension2D;
    uint32_t optimalBufferCopyRowPitchAlignment;
