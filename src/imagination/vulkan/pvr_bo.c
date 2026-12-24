@@ -29,10 +29,6 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
-#include <pthread.h>
 #include <dlfcn.h>
 #include <vulkan/vulkan.h>
 
@@ -275,228 +271,6 @@ void pvr_bo_list_dump(struct pvr_dump_ctx *const ctx,
    }
 }
 
-/* -----------------------------------------------------------------------
- * Freed-bo recycle pool.
- *
- * pvr_bo_alloc()/pvr_bo_free() is the *only* path used for
- * PVR_WINSYS_BO_TYPE_GPU allocations (driver-internal memory: images,
- * suballocator slabs, etc). Display buffers and imported dma-bufs are
- * created directly in pvr_device.c via different winsys entry points and
- * never pass through here, so this pool structurally never touches them.
- *
- * Each pvr_bo_alloc()/pvr_bo_free() round trip costs a kernel PMR
- * create+zero, a heap VA reservation and an MMU page mapping (and the
- * mirror image on free: MMU unmap + PMR destroy). On a GTK4/Vulkan resize
- * that happens every frame for the swapchain-sized render targets, which
- * is where the measured 70% kernel time (DeviceMemSet,
- * OSCPUCacheFlushRangeKM, MMU_Map/UnmapPages, _AllocOSPages) comes from.
- *
- * Instead of destroying a bo at pvr_bo_free() time, keep it (with its
- * already-mapped vma, same GPU address) in a small pool, bounded by size
- * and age, and hand it back out of pvr_bo_alloc() when a new request fits.
- * This only recycles a bo after the caller has dropped its last
- * reference, i.e. after whatever would have made pvr_bo_free() safe to
- * call for real (the Vulkan API already requires the app to make sure the
- * GPU is done with an object before destroying it) -- recycling is never
- * less safe than the free() it replaces.
- *
- * Any real PMR is always created with PVR_SRV_MEMALLOCFLAG_ZERO_ON_ALLOC
- * (see pvr_srv_get_alloc_flags()), i.e. every pvr_bo_alloc() caller is
- * implicitly promised zeroed memory. A recycled bo re-zeroes its content
- * in software before being handed back out, which is what pays for
- * skipping the kernel's zero-at-alloc path.
- *
- * Disable with PVR_BO_NO_RECYCLE=1 (falls back to the original
- * alloc/free-every-time behaviour exactly).
- */
-
-#define PVR_BO_CACHE_MAX_BYTES (64ull * 1024 * 1024)
-#define PVR_BO_CACHE_MAX_AGE_NS (2000000000ull) /* 2s */
-
-struct pvr_bo_cache_entry {
-   struct list_head link;
-   struct pvr_device *device;
-   struct pvr_winsys_heap *heap;
-   struct pvr_bo *bo;
-   uint64_t flags;
-   uint64_t size;
-   uint64_t age_ns;
-};
-
-static pthread_mutex_t g_pvr_bo_cache_mtx = PTHREAD_MUTEX_INITIALIZER;
-static struct list_head g_pvr_bo_cache_list = { &g_pvr_bo_cache_list,
-                                                &g_pvr_bo_cache_list };
-static uint64_t g_pvr_bo_cache_total_bytes;
-static int g_pvr_bo_cache_disabled = -1;
-
-static inline uint64_t pvr_bo_now_ns(void)
-{
-   struct timespec ts;
-   clock_gettime(CLOCK_MONOTONIC, &ts);
-   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
-
-static inline bool pvr_bo_cache_disabled(void)
-{
-   if (unlikely(g_pvr_bo_cache_disabled < 0)) {
-      const char *env = getenv("PVR_BO_NO_RECYCLE");
-      g_pvr_bo_cache_disabled = (env && env[0] && env[0] != '0') ? 1 : 0;
-   }
-
-   return g_pvr_bo_cache_disabled != 0;
-}
-
-/* Must be called with g_pvr_bo_cache_mtx held. Actually tears down a bo via
- * the winsys (the same work pvr_bo_free() used to always do).
- */
-static void pvr_bo_free_real(struct pvr_device *device, struct pvr_bo *pvr_bo);
-
-static void pvr_bo_cache_evict_entry_locked(struct pvr_bo_cache_entry *entry)
-{
-   list_del(&entry->link);
-   g_pvr_bo_cache_total_bytes -= entry->size;
-   pvr_bo_free_real(entry->device, entry->bo);
-   free(entry);
-}
-
-/* Looks for a cached bo that can satisfy this request, removing it from the
- * pool on a hit. Opportunistically prunes aged-out / over-budget entries
- * while walking the (small) list either way.
- */
-static struct pvr_bo *pvr_bo_cache_try_alloc(struct pvr_device *device,
-                                             struct pvr_winsys_heap *heap,
-                                             uint64_t size,
-                                             uint64_t alignment,
-                                             uint64_t flags)
-{
-   struct pvr_bo_cache_entry *entry, *tmp;
-   struct pvr_bo *found = NULL;
-   const uint64_t now = pvr_bo_now_ns();
-
-   if (pvr_bo_cache_disabled())
-      return NULL;
-
-   pthread_mutex_lock(&g_pvr_bo_cache_mtx);
-
-   list_for_each_entry_safe (struct pvr_bo_cache_entry,
-                             entry,
-                             &g_pvr_bo_cache_list,
-                             link) {
-      const bool too_old = (now - entry->age_ns) > PVR_BO_CACHE_MAX_AGE_NS;
-      const bool over_budget =
-         g_pvr_bo_cache_total_bytes > PVR_BO_CACHE_MAX_BYTES;
-
-      if (!found && entry->device == device && entry->heap == heap &&
-          entry->flags == flags && entry->size >= size &&
-          (entry->bo->vma->dev_addr.addr % alignment) == 0) {
-         list_del(&entry->link);
-         g_pvr_bo_cache_total_bytes -= entry->size;
-         found = entry->bo;
-         free(entry);
-         continue;
-      }
-
-      if (too_old || over_budget)
-         pvr_bo_cache_evict_entry_locked(entry);
-   }
-
-   pthread_mutex_unlock(&g_pvr_bo_cache_mtx);
-
-   if (!found)
-      return NULL;
-
-   /* Honour the implicit zero-on-alloc promise every real pvr_bo_alloc()
-    * makes: whoever asked for this memory must see it zeroed, even though
-    * we skipped the kernel path that would have done it for us.
-    */
-   {
-      const bool want_mapped = (flags & PVR_BO_ALLOC_FLAG_CPU_MAPPED) != 0;
-      const bool was_mapped = found->bo->map != NULL;
-
-      if (!was_mapped)
-         device->ws->ops->buffer_map(found->bo, NULL);
-
-      if (likely(found->bo->map)) {
-         memset(found->bo->map, 0, found->bo->size);
-         VG(VALGRIND_MAKE_MEM_DEFINED(found->bo->map, found->bo->size));
-      } else {
-         /* Could not get a write mapping (shouldn't happen: recycle-eligible
-          * bos are always created with forced CPU access, see
-          * pvr_bo_alloc_to_winsys_flags()). Be safe and just don't recycle.
-          */
-         pvr_bo_free_real(device, found);
-         return NULL;
-      }
-
-      if (!want_mapped && !was_mapped)
-         device->ws->ops->buffer_unmap(found->bo, false);
-   }
-
-   return found;
-}
-
-/* Tries to put a freed bo in the pool instead of destroying it for real.
- * Returns true if it took ownership of pvr_bo.
- */
-static bool pvr_bo_cache_try_store(struct pvr_device *device,
-                                   struct pvr_bo *pvr_bo)
-{
-   struct pvr_bo_cache_entry *entry;
-   uint64_t bo_size;
-
-   if (pvr_bo_cache_disabled())
-      return false;
-
-   /* Never recycle PM/FW-protected (secure) memory: keep its lifetime exactly
-    * as explicit as before.
-    */
-   if (pvr_bo->alloc_flags & PVR_BO_ALLOC_FLAG_PM_FW_PROTECT)
-      return false;
-
-   bo_size = pvr_bo->bo->size;
-   if (bo_size == 0 || bo_size > PVR_BO_CACHE_MAX_BYTES)
-      return false;
-
-   entry = malloc(sizeof(*entry));
-   if (!entry)
-      return false; /* Fall back to freeing it for real. */
-
-   entry->device = device;
-   entry->heap = pvr_bo->vma->heap;
-   entry->bo = pvr_bo;
-   entry->flags = pvr_bo->alloc_flags;
-   entry->size = bo_size;
-   entry->age_ns = pvr_bo_now_ns();
-
-   pthread_mutex_lock(&g_pvr_bo_cache_mtx);
-   list_addtail(&entry->link, &g_pvr_bo_cache_list);
-   g_pvr_bo_cache_total_bytes += bo_size;
-
-   /* Opportunistically prune while we already hold the lock. */
-   {
-      struct pvr_bo_cache_entry *e, *tmp;
-      const uint64_t now = pvr_bo_now_ns();
-
-      list_for_each_entry_safe (struct pvr_bo_cache_entry,
-                                e,
-                                &g_pvr_bo_cache_list,
-                                link) {
-         const bool too_old = (now - e->age_ns) > PVR_BO_CACHE_MAX_AGE_NS;
-         const bool over_budget =
-            g_pvr_bo_cache_total_bytes > PVR_BO_CACHE_MAX_BYTES;
-
-         if (too_old || over_budget)
-            pvr_bo_cache_evict_entry_locked(e);
-      }
-   }
-
-   pthread_mutex_unlock(&g_pvr_bo_cache_mtx);
-
-   return true;
-}
-
-/* ----------------------------------------------------------------------- */
-
 static uint32_t pvr_bo_alloc_to_winsys_flags(uint64_t flags)
 {
    uint32_t ws_flags = 0;
@@ -507,18 +281,8 @@ static uint32_t pvr_bo_alloc_to_winsys_flags(uint64_t flags)
    if (flags & PVR_BO_ALLOC_FLAG_GPU_UNCACHED)
       ws_flags |= PVR_WINSYS_BO_FLAG_GPU_UNCACHED;
 
-   if (flags & PVR_BO_ALLOC_FLAG_PM_FW_PROTECT) {
+   if (flags & PVR_BO_ALLOC_FLAG_PM_FW_PROTECT)
       ws_flags |= PVR_WINSYS_BO_FLAG_PM_FW_PROTECT;
-   } else if (!pvr_bo_cache_disabled()) {
-      /* So a freed bo can be recycled we need to be able to map-and-zero it
-       * on reuse even if this particular caller never asked for CPU access
-       * (e.g. device-local images, the common case on a GTK4/Vulkan
-       * resize). This only widens the PMR's *allowed* host access; nothing
-       * maps it unless/until it is actually recycled. Never do this for
-       * PM_FW_PROTECT (secure) memory.
-       */
-      ws_flags |= PVR_WINSYS_BO_FLAG_CPU_ACCESS;
-   }
 
    return ws_flags;
 }
@@ -598,15 +362,6 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
       }
    }
 
-   pvr_bo = pvr_bo_cache_try_alloc(device, heap, size, alignment, flags);
-   if (pvr_bo) {
-      pvr_bo->ref_count = 1;
-      pvr_bo->alloc_flags = flags;
-      pvr_bo_store_insert(device->bo_store, pvr_bo);
-      *pvr_bo_out = pvr_bo;
-      return VK_SUCCESS;
-   }
-
    pvr_bo = pvr_bo_alloc_bo(device);
    if (!pvr_bo) {
       result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -614,7 +369,6 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
    }
 
    pvr_bo->ref_count = 1;
-   pvr_bo->alloc_flags = flags;
 
    result = device->ws->ops->buffer_create(device->ws,
                                            size,
@@ -720,36 +474,6 @@ void pvr_bo_cpu_unmap(struct pvr_device *device, struct pvr_bo *pvr_bo)
 }
 
 /**
- * \brief Actually tears a buffer object down via the winsys. This is the
- * original, unconditional behaviour of pvr_bo_free() before bo recycling was
- * added: it is used both for the "really free it" case and to evict entries
- * out of the recycle pool.
- */
-static void pvr_bo_free_real(struct pvr_device *device, struct pvr_bo *pvr_bo)
-{
-#if defined(HAVE_VALGRIND)
-   vk_free(&device->vk.alloc, pvr_bo->bo->vbits);
-#endif /* defined(HAVE_VALGRIND) */
-
-   /* Note: the bo store entry is removed by the caller (pvr_bo_free()),
-    * exactly once, before deciding whether to recycle or really free this
-    * bo -- never here, since this is also reached from the recycle pool's
-    * eviction path for a bo that was already removed from the store the
-    * moment it was handed to pvr_bo_free().
-    */
-
-   device->ws->ops->vma_unmap(pvr_bo->vma);
-   device->ws->ops->heap_free(pvr_bo->vma);
-
-   if (pvr_bo->bo->map)
-      device->ws->ops->buffer_unmap(pvr_bo->bo, false);
-
-   device->ws->ops->buffer_destroy(pvr_bo->bo);
-
-   pvr_bo_free_bo(device, pvr_bo);
-}
-
-/**
  * \brief Interface to free the buffer object.
  *
  * \param[in] device Logical device pointer.
@@ -765,23 +489,21 @@ void pvr_bo_free(struct pvr_device *device, struct pvr_bo *pvr_bo)
    if (!p_atomic_dec_zero(&pvr_bo->ref_count))
       return;
 
-   /* pvr_bo_alloc()/pvr_bo_free() is only ever used for
-    * PVR_WINSYS_BO_TYPE_GPU memory (never display buffers or imported
-    * dma-bufs, see the comment above the recycle pool), and by the time
-    * ref_count reaches zero the caller has already given up its last
-    * reference the same way it would have right before the old
-    * unconditional free -- recycling is not asking the GPU for anything
-    * the original code didn't already assume was safe.
-    *
-    * Remove it from the bo store exactly once here, whether or not it ends
-    * up recycled: pvr_bo_alloc() re-inserts it on reuse.
-    */
+#if defined(HAVE_VALGRIND)
+   vk_free(&device->vk.alloc, pvr_bo->bo->vbits);
+#endif /* defined(HAVE_VALGRIND) */
+
    pvr_bo_store_remove(device->bo_store, pvr_bo);
 
-   if (pvr_bo_cache_try_store(device, pvr_bo))
-      return;
+   device->ws->ops->vma_unmap(pvr_bo->vma);
+   device->ws->ops->heap_free(pvr_bo->vma);
 
-   pvr_bo_free_real(device, pvr_bo);
+   if (pvr_bo->bo->map)
+      device->ws->ops->buffer_unmap(pvr_bo->bo, false);
+
+   device->ws->ops->buffer_destroy(pvr_bo->bo);
+
+   pvr_bo_free_bo(device, pvr_bo);
 }
 
 /**
