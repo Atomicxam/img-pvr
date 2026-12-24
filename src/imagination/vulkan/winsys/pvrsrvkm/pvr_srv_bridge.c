@@ -604,6 +604,10 @@ VkResult pvr_srv_alloc_pmr(int fd,
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
+   if (getenv("PVR_SRV_TRACE_ALLOC_SIZES"))
+      fprintf(stderr, "pvr-srv-alloc-pmr: size=%lu block_size=%lu phy_blocks=%u virt_blocks=%u flags=0x%lx\n",
+              (unsigned long)size, (unsigned long)block_size, phy_blocks, virt_blocks, (unsigned long)flags);
+
    int result = CALL(fd,
                      PVR_SRV_BRIDGE_MM,
                      PVR_SRV_FN_MM_PHYSMEMNEWRAMBACKEDLOCKEDPMR,
