@@ -44,6 +44,7 @@
 #include "util/list.h"
 #include "util/log.h"
 #include "util/macros.h"
+#include "util/mesa-blake3.h"
 #include "util/vma.h"
 #include "vk_alloc.h"
 #include "vk_descriptor_update_template.h"
@@ -244,6 +245,36 @@ VkResult pvr_CreateDescriptorSetLayout(
 
    free(bindings);
    free(binding_flags);
+
+   /* FASE13: populate vk.blake3 so the pipeline cache (pvr_pipeline_cache.c)
+    * can key on it instead of walking the layout by hand every time. Must
+    * cover everything pvr_init_descriptors()/pvr_setup_descriptors() read
+    * from a binding: type, stage_flags, descriptor_count and whether it has
+    * immutable samplers (the samplers themselves are not hashed here --
+    * layouts with a ycbcr-converting immutable sampler bypass the pipeline
+    * cache entirely, see pvr_pipeline_layout_has_ycbcr()).
+    */
+   {
+      struct mesa_blake3 blake3_ctx;
+
+      _mesa_blake3_init(&blake3_ctx);
+      _mesa_blake3_update(&blake3_ctx, &layout->flags, sizeof(layout->flags));
+      _mesa_blake3_update(&blake3_ctx, &layout->binding_count, sizeof(layout->binding_count));
+
+      for (uint32_t b = 0; b < layout->binding_count; b++) {
+         const struct pvr_descriptor_set_layout_binding *lb = &layout->bindings[b];
+
+         _mesa_blake3_update(&blake3_ctx, &lb->type, sizeof(lb->type));
+         _mesa_blake3_update(&blake3_ctx, &lb->flags, sizeof(lb->flags));
+         _mesa_blake3_update(&blake3_ctx, &lb->stage_flags, sizeof(lb->stage_flags));
+         _mesa_blake3_update(&blake3_ctx, &lb->descriptor_count, sizeof(lb->descriptor_count));
+         _mesa_blake3_update(&blake3_ctx,
+                             &lb->immutable_sampler_count,
+                             sizeof(lb->immutable_sampler_count));
+      }
+
+      _mesa_blake3_final(&blake3_ctx, layout->vk.blake3);
+   }
 
    *pSetLayout = pvr_descriptor_set_layout_to_handle(layout);
 
