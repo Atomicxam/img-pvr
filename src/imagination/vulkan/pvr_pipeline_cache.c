@@ -27,6 +27,7 @@
 #include "pvr_pipeline.h"
 #include "pvr_sampler.h"
 
+#include "util/blob.h"
 #include "util/log.h"
 #include "util/macros.h"
 #include "util/mesa-blake3.h"
@@ -516,9 +517,8 @@ void pvr_compute_pipeline_cache_key(struct pvr_device *device,
 }
 
 /* ---------------------------------------------------------------------
- * Cache object: one compiled stage, stored in-memory only in the
- * vk_pipeline_cache (no serialize/deserialize -- see file comment for why
- * that is a deliberate scope cut for this entrega).
+ * Cache object: one compiled stage. Serializable, so it also reaches the
+ * disk cache and vkGetPipelineCacheData() and survives the process.
  * ------------------------------------------------------------------- */
 
 struct pvr_pipeline_cache_object {
@@ -547,9 +547,19 @@ pvr_pipeline_cache_object_destroy(UNUSED struct vk_device *device,
    ralloc_free(obj);
 }
 
+static bool
+pvr_pipeline_cache_object_serialize(struct vk_pipeline_cache_object *object,
+                                    struct blob *blob);
+
+static struct vk_pipeline_cache_object *
+pvr_pipeline_cache_object_deserialize(struct vk_pipeline_cache *cache,
+                                      const void *key_data,
+                                      size_t key_size,
+                                      struct blob_reader *blob);
+
 static const struct vk_pipeline_cache_object_ops pvr_pipeline_cache_object_ops = {
-   .serialize = NULL,
-   .deserialize = NULL,
+   .serialize = pvr_pipeline_cache_object_serialize,
+   .deserialize = pvr_pipeline_cache_object_deserialize,
    .destroy = pvr_pipeline_cache_object_destroy,
 };
 
@@ -587,6 +597,124 @@ static bool deep_copy_desc_sets(void *mem_ctx, pco_data *data)
    return true;
 }
 
+/* On-disk format: raw structs with every pointer cleared, then the pointed-to
+ * data. Raw structs are fine here because pipelineCacheUUID and the disk cache
+ * key both include the build id, so only this exact build reads them back.
+ */
+#define PVR_PIPELINE_CACHE_MAGIC 0x54323230u /* "T220" */
+
+static bool
+pvr_pipeline_cache_object_serialize(struct vk_pipeline_cache_object *object,
+                                    struct blob *blob)
+{
+   const struct pvr_pipeline_cache_object *obj =
+      container_of(object, struct pvr_pipeline_cache_object, base);
+   pco_data data = obj->data;
+
+   for (uint32_t s = 0; s < ARRAY_SIZE(data.common.desc_sets); s++)
+      data.common.desc_sets[s].bindings = NULL;
+
+   blob_write_uint32(blob, PVR_PIPELINE_CACHE_MAGIC);
+   blob_write_uint32(blob, obj->stage);
+   blob_write_uint32(blob, obj->has_coeff_program);
+   blob_write_uint32(blob, obj->is_passthrough);
+   blob_write_uint32(blob, obj->binary_size);
+   blob_write_bytes(blob, &data, sizeof(data));
+   blob_write_bytes(blob, &obj->coeff_program, sizeof(obj->coeff_program));
+
+   for (uint32_t s = 0; s < ARRAY_SIZE(data.common.desc_sets); s++) {
+      const pco_descriptor_set_data *set = &obj->data.common.desc_sets[s];
+      const uint32_t count = set->bindings ? set->binding_count : 0;
+
+      blob_write_uint32(blob, set->bindings != NULL);
+      if (count)
+         blob_write_bytes(blob, set->bindings, sizeof(*set->bindings) * count);
+   }
+
+   blob_write_bytes(blob, obj->binary, obj->binary_size);
+
+   return !blob->out_of_memory;
+}
+
+static struct vk_pipeline_cache_object *
+pvr_pipeline_cache_object_deserialize(struct vk_pipeline_cache *cache,
+                                      const void *key_data,
+                                      size_t key_size,
+                                      struct blob_reader *blob)
+{
+   struct pvr_pipeline_cache_object *obj;
+   uint8_t *key_copy;
+
+   if (blob_read_uint32(blob) != PVR_PIPELINE_CACHE_MAGIC)
+      return NULL;
+
+   obj = rzalloc_size(NULL, sizeof(*obj));
+   if (!obj)
+      return NULL;
+
+   key_copy = ralloc_array_size(obj, 1, key_size);
+   if (!key_copy)
+      goto fail;
+   memcpy(key_copy, key_data, key_size);
+
+   vk_pipeline_cache_object_init(cache->base.device,
+                                 &obj->base,
+                                 &pvr_pipeline_cache_object_ops,
+                                 key_copy,
+                                 key_size);
+
+   obj->stage = blob_read_uint32(blob);
+   obj->has_coeff_program = blob_read_uint32(blob);
+   obj->is_passthrough = blob_read_uint32(blob);
+   obj->binary_size = blob_read_uint32(blob);
+   blob_copy_bytes(blob, &obj->data, sizeof(obj->data));
+   blob_copy_bytes(blob, &obj->coeff_program, sizeof(obj->coeff_program));
+   obj->coeff_program.data_segment = NULL;
+
+   if (blob->overrun)
+      goto fail;
+
+   for (uint32_t s = 0; s < ARRAY_SIZE(obj->data.common.desc_sets); s++) {
+      pco_descriptor_set_data *set = &obj->data.common.desc_sets[s];
+      const bool present = blob_read_uint32(blob);
+      const size_t size = sizeof(*set->bindings) * (size_t)set->binding_count;
+      const void *src;
+
+      set->bindings = NULL;
+      if (!present)
+         continue;
+
+      /* Bounds-checked by the reader before anything is allocated. */
+      src = blob_read_bytes(blob, size);
+      if (blob->overrun)
+         goto fail;
+
+      set->bindings = rzalloc_array_size(obj,
+                                         sizeof(*set->bindings),
+                                         set->binding_count);
+      if (!set->bindings)
+         goto fail;
+      if (size)
+         memcpy(set->bindings, src, size);
+   }
+
+   const void *binary = blob_read_bytes(blob, obj->binary_size);
+   if (blob->overrun)
+      goto fail;
+
+   obj->binary = ralloc_size(obj, obj->binary_size ? obj->binary_size : 1);
+   if (!obj->binary)
+      goto fail;
+   if (obj->binary_size)
+      memcpy(obj->binary, binary, obj->binary_size);
+
+   return &obj->base;
+
+fail:
+   ralloc_free(obj);
+   return NULL;
+}
+
 void pvr_pipeline_cache_store_stage(
    struct pvr_device *device,
    struct vk_pipeline_cache *cache,
@@ -603,11 +731,10 @@ void pvr_pipeline_cache_store_stage(
       return;
 
    /* Transform feedback: nir_xfb_info's lifetime is not modelled by this
-    * cache (see file comment). Only the vertex stage has it, but the check
-    * is harmless for fragment/compute (their xfb_info alias is unused and
-    * zero-initialized).
+    * cache (see file comment). Only look at it for the vertex stage: vs, fs
+    * and cs share a union, so for the others these bytes are something else.
     */
-   if (data->vs.xfb_info != NULL)
+   if (stage == MESA_SHADER_VERTEX && data->vs.xfb_info != NULL)
       return;
 
    struct pvr_pipeline_cache_object *obj = rzalloc_size(NULL, sizeof(*obj));
@@ -692,6 +819,11 @@ bool pvr_pipeline_cache_lookup_stage(struct pvr_device *device,
    struct pvr_pipeline_cache_object *obj =
       container_of(object, struct pvr_pipeline_cache_object, base);
 
+   if (obj->stage != stage) {
+      vk_pipeline_cache_object_unref(&device->vk, object);
+      return false;
+   }
+
    memset(out, 0, sizeof(*out));
    out->data = obj->data;
 
@@ -711,7 +843,12 @@ bool pvr_pipeline_cache_lookup_stage(struct pvr_device *device,
 
    out->binary_size = obj->binary_size;
    out->binary = malloc(obj->binary_size ? obj->binary_size : 1);
-   if (out->binary && obj->binary_size)
+   if (!out->binary) {
+      pvr_cached_stage_finish(out);
+      vk_pipeline_cache_object_unref(&device->vk, object);
+      return false;
+   }
+   if (obj->binary_size)
       memcpy(out->binary, obj->binary, obj->binary_size);
 
    out->has_coeff_program = obj->has_coeff_program;

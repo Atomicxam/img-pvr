@@ -21,7 +21,7 @@
  * scratch even though GTK passes the same 36-byte VkPipelineCache every
  * time.
  *
- * This file adds a real, in-memory, per-stage cache on top of
+ * This file adds a real, per-stage cache on top of
  * `vk_pipeline_cache`:
  *
  *  - The key is a 32-byte BLAKE3 hash of *every* input the compile reads:
@@ -57,14 +57,10 @@
  *    feedback): storing is simply skipped for those, so they always miss
  *    and always compile, which is always correct.
  *
- *  - The cached object is in-memory only for now (no serialize/deserialize,
- *    so it is never written to vk_pipeline_cache's disk cache and never
- *    exported by vkGetPipelineCacheData()). That is a deliberate scope cut:
- *    the measured problem (first-frame and per-redraw latency within one
- *    running process) only needs the in-memory cache to survive for the
- *    lifetime of the VkPipelineCache object GTK creates once at startup.
- *    Disk persistence across process restarts is future work, see
- *    FASE13-codigo-20261224.md.
+ *  - Objects are serializable: they reach Mesa's disk cache and
+ *    vkGetPipelineCacheData(), so opening an app a second time does not
+ *    compile anything. pipelineCacheUUID and the disk cache key include the
+ *    build id, so a new driver build never reads old entries.
  *
  *  - PVR_T220_CACHE_CHECK=1 makes every cache hit *also* recompile from
  *    scratch and compares the result byte-for-byte (binary) and
