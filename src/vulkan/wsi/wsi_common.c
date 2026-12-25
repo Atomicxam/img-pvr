@@ -2370,6 +2370,50 @@ wsi_signal_fence_for_image(struct vk_device *device,
                          &fence->temporary);
 }
 
+/* t220: cronometro para separar "espera a la GPU" de "espera de buffer".
+ * Se prende con T220_SYNC_TRACE=1 y escribe un resumen a stderr cada 60
+ * presentaciones. Apagado no cuesta nada (una lectura de variable).
+ */
+struct t220_trace {
+   bool on, probado;
+   unsigned n;
+   double acquire, wait, present;
+};
+static struct t220_trace t220_trace;
+
+static double
+t220_ms(void)
+{
+   struct timespec t;
+   clock_gettime(CLOCK_MONOTONIC, &t);
+   return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+
+static bool
+t220_trace_on(void)
+{
+   if (!t220_trace.probado) {
+      const char *e = getenv("T220_SYNC_TRACE");
+      t220_trace.on = e && *e && strcmp(e, "0") != 0;
+      t220_trace.probado = true;
+   }
+   return t220_trace.on;
+}
+
+static void
+t220_trace_frame(void)
+{
+   if (++t220_trace.n < 60)
+      return;
+   fprintf(stderr,
+           "t220: por cuadro (n=%u): acquire %.1f ms | WaitForFences %.1f ms | "
+           "queue_present %.1f ms\n",
+           t220_trace.n, t220_trace.acquire / t220_trace.n,
+           t220_trace.wait / t220_trace.n, t220_trace.present / t220_trace.n);
+   t220_trace.n = 0;
+   t220_trace.acquire = t220_trace.wait = t220_trace.present = 0;
+}
+
 VkResult
 wsi_common_acquire_next_image2(const struct wsi_device *wsi,
                                VkDevice _device,
@@ -2379,8 +2423,12 @@ wsi_common_acquire_next_image2(const struct wsi_device *wsi,
    VK_FROM_HANDLE(wsi_swapchain, swapchain, pAcquireInfo->swapchain);
    VK_FROM_HANDLE(vk_device, device, _device);
 
+   double t220_t0 = t220_trace_on() ? t220_ms() : 0.0;
    VkResult result = swapchain->acquire_next_image(swapchain, pAcquireInfo,
                                                    pImageIndex);
+   if (t220_trace.on)
+      t220_trace.acquire += t220_ms() - t220_t0;
+
    if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
       return result;
    struct wsi_image *image =
@@ -2972,20 +3020,38 @@ wsi_common_queue_present(const struct wsi_device *wsi,
        * attach it to the dma-buf before we present so that the present
        * implicitly syncs on it.
        */
+      bool dma_buf_fence_attached = false;
       if (swapchain->dma_buf_semaphore != VK_NULL_HANDLE) {
 #ifdef HAVE_LIBDRM
          assert(!swapchain->image_info.explicit_sync);
          results[i] = wsi_signal_dma_buf_from_semaphore(swapchain, image);
          if (results[i] != VK_SUCCESS)
             continue;
+         dma_buf_fence_attached = true;
 #else
          UNREACHABLE("We shouldn't have a dma-buf semaphore without libdrm");
 #endif
       }
 
-      if (swapchain->sw || wsi->wait_before_present) {
+      /* wait_before_present existe para drivers/kernels donde nada le avisa al
+       * compositor cuando el dma-buf esta listo. Si justo arriba dejamos la
+       * valla de este cuadro DENTRO del dma-buf (sincronizacion implicita), el
+       * compositor ya la va a respetar y no hay por que gastar aca los ~58 ms
+       * de esperar a la GPU: presentamos de inmediato.
+       *
+       * swapchain->sw es otra cosa y sigue esperando siempre: ahi la CPU tiene
+       * que leer la imagen para copiarla a un buffer de wl_shm.
+       */
+      double t220_t0 = t220_trace_on() ? t220_ms() : 0.0;
+      if (swapchain->sw ||
+          (wsi->wait_before_present && !dma_buf_fence_attached)) {
          wsi->WaitForFences(vk_device_to_handle(dev),
                             1, &swapchain->fences[image_index], true, ~0ull);
+      }
+      if (t220_trace.on) {
+         double t220_t1 = t220_ms();
+         t220_trace.wait += t220_t1 - t220_t0;
+         t220_t0 = t220_t1;
       }
 
       const VkPresentRegionKHR *region = NULL;
@@ -2995,6 +3061,10 @@ wsi_common_queue_present(const struct wsi_device *wsi,
       results[i] = swapchain->queue_present(swapchain, image_index,
                                             image_signal_infos[i].present_id,
                                             region);
+      if (t220_trace.on) {
+         t220_trace.present += t220_ms() - t220_t0;
+         t220_trace_frame();
+      }
       if (results[i] != VK_SUCCESS && results[i] != VK_SUBOPTIMAL_KHR)
          continue;
 

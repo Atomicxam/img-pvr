@@ -28,6 +28,7 @@
 #include "util/os_file.h"
 #include "util/log.h"
 #include "util/u_atomic.h"
+#include "util/u_debug.h"
 #include "util/xmlconfig.h"
 #include "vk_device.h"
 #include "vk_physical_device.h"
@@ -38,11 +39,98 @@
 #include "util/libsync.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <time.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <sys/ioctl.h>
 #include <xf86drm.h>
+
+/* ------------------------------------------------------------------------
+ * t220: kernel 4.19 sin DMA_BUF_IOCTL_{IMPORT,EXPORT}_SYNC_FILE
+ *
+ * Esos dos ioctl del fd del dma-buf aparecieron en 5.20. El modulo t220_sync
+ * ofrece exactamente los mismos dos servicios por /dev/t220_sync, con el fd del
+ * dma-buf adentro de la estructura. Si el dispositivo no existe (o se apaga con
+ * T220_SYNC=0), estas funciones devuelven VK_ERROR_FEATURE_NOT_PRESENT igual
+ * que antes y todo el WSI se comporta como hoy.
+ *
+ * ABI: ~/t220_build/c2/t220_sync/t220_sync_uapi.h (copiado aca para no
+ * depender de una cabecera fuera del arbol).
+ * ------------------------------------------------------------------------ */
+#define T220_SYNC_READ          (1 << 0)
+#define T220_SYNC_WRITE         (2 << 0)
+#define T220_SYNC_RW            (T220_SYNC_READ | T220_SYNC_WRITE)
+#define T220_SYNC_ALREADY_DONE  (1u << 31)
+
+struct t220_sync_file {
+   uint32_t flags;
+   int32_t dmabuf_fd;
+   int32_t sync_fd;
+   uint32_t pad;
+};
+
+#define T220_SYNC_IOC_BASE 0xB7
+#define T220_SYNC_IOC_IMPORT _IOW(T220_SYNC_IOC_BASE, 1, struct t220_sync_file)
+#define T220_SYNC_IOC_EXPORT _IOWR(T220_SYNC_IOC_BASE, 2, struct t220_sync_file)
+
+/* Devuelve el fd de /dev/t220_sync, o -1 si no se puede usar. Se abre una sola
+ * vez por proceso y no se cierra nunca (vive lo que vive el ICD).
+ */
+static int
+wsi_t220_sync_device(void)
+{
+   static int dev_fd = -2; /* -2 = sin probar, -1 = no disponible */
+
+   int fd = p_atomic_read(&dev_fd);
+   if (likely(fd != -2))
+      return fd;
+
+   fd = -1;
+   if (debug_get_bool_option("T220_SYNC", true)) {
+      fd = open("/dev/t220_sync", O_RDWR | O_CLOEXEC);
+      if (fd < 0) {
+         mesa_logd("wsi: /dev/t220_sync no disponible (%s); se espera a la GPU "
+                   "antes de presentar, como siempre.", strerror(errno));
+         fd = -1;
+      }
+   }
+
+   int prev = p_atomic_cmpxchg(&dev_fd, -2, fd);
+   if (prev != -2) {
+      /* Otro hilo gano la carrera: nos quedamos con el suyo. */
+      if (fd >= 0)
+         close(fd);
+      return prev;
+   }
+
+   return fd;
+}
+
+static VkResult
+wsi_t220_sync_ioctl(unsigned long cmd, struct t220_sync_file *arg)
+{
+   int dev_fd = wsi_t220_sync_device();
+   if (dev_fd < 0)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   int ret;
+   do {
+      ret = ioctl(dev_fd, cmd, arg);
+   } while (ret == -1 && errno == EINTR);
+
+   if (ret) {
+      if (errno == ENOTTY || errno == EBADF || errno == ENOSYS ||
+          errno == EOPNOTSUPP || errno == ENODEV) {
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+      }
+      mesa_loge("MESA: t220_sync ioctl fallo '%s'", strerror(errno));
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+
+   return VK_SUCCESS;
+}
 
 static VkResult
 wsi_dma_buf_export_sync_file(int dma_buf_fd, int *sync_file_fd)
@@ -54,7 +142,18 @@ wsi_dma_buf_export_sync_file(int dma_buf_fd, int *sync_file_fd)
    int ret = drmIoctl(dma_buf_fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &export);
    if (ret) {
       if (errno == ENOTTY || errno == EBADF || errno == ENOSYS) {
-         return VK_ERROR_FEATURE_NOT_PRESENT;
+         /* t220: el kernel no sabe de este ioctl; probamos con el modulo. */
+         struct t220_sync_file arg = {
+            .flags = T220_SYNC_RW,
+            .dmabuf_fd = dma_buf_fd,
+            .sync_fd = -1,
+         };
+         VkResult result = wsi_t220_sync_ioctl(T220_SYNC_IOC_EXPORT, &arg);
+         if (result != VK_SUCCESS)
+            return result;
+
+         *sync_file_fd = arg.sync_fd;
+         return VK_SUCCESS;
       } else {
          mesa_loge("MESA: failed to export sync file '%s'", strerror(errno));
          return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -76,7 +175,13 @@ wsi_dma_buf_import_sync_file(int dma_buf_fd, int sync_file_fd)
    int ret = drmIoctl(dma_buf_fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &import);
    if (ret) {
       if (errno == ENOTTY || errno == EBADF || errno == ENOSYS) {
-         return VK_ERROR_FEATURE_NOT_PRESENT;
+         /* t220: idem, por /dev/t220_sync. */
+         struct t220_sync_file arg = {
+            .flags = T220_SYNC_RW,
+            .dmabuf_fd = dma_buf_fd,
+            .sync_fd = sync_file_fd,
+         };
+         return wsi_t220_sync_ioctl(T220_SYNC_IOC_IMPORT, &arg);
       } else {
          mesa_loge("MESA: failed to import sync file '%s'", strerror(errno));
          return VK_ERROR_OUT_OF_HOST_MEMORY;

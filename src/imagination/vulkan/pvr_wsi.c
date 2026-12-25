@@ -84,7 +84,15 @@ VkResult pvr_wsi_init(struct pvr_physical_device *pdevice)
     * common Wayland code to fall back to its CPU-copy swapchain path (wsi_wl_display sw=true)
     * instead of failing VK_ERROR_SURFACE_LOST_KHR when no dmabuf global is advertised. */
    pdevice->wsi_device.wl_sw_fallback = true;
-   /* pvrsrvkm on 4.19: no DMA_BUF_IOCTL_IMPORT_SYNC_FILE and no syncobj timelines. */
+   /* pvrsrvkm on 4.19: no DMA_BUF_IOCTL_IMPORT_SYNC_FILE and no syncobj
+    * timelines, so by default nothing tells the compositor when a dma-buf is
+    * ready and we have to wait for the GPU before presenting (~58 ms/frame).
+    *
+    * t220: with the t220_sync module loaded (/dev/t220_sync) the WSI can put
+    * the frame's fence inside the dma-buf instead, and then this wait is
+    * skipped per-frame in wsi_common_queue_present(). The flag stays true as
+    * the fallback for when the module is not there.
+    */
    pdevice->wsi_device.wait_before_present = true;
    pdevice->wsi_device.can_present_on_device = pvr_can_present_on_device;
    pdevice->vk.wsi_device = &pdevice->wsi_device;
