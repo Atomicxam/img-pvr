@@ -679,16 +679,6 @@ bool pco_dce(pco_shader *shader)
    return progress;
 }
 
-static inline bool only_uncollated_elems(pco_instr *vec)
-{
-   pco_foreach_instr_src (psrc, vec) {
-      if (pco_ref_get_chans(*psrc) > 1)
-         return false;
-   }
-
-   return true;
-}
-
 /**
  * \brief Shrinks vectors with unused components.
  *
@@ -702,10 +692,6 @@ bool pco_shrink_vecs(pco_shader *shader)
    pco_foreach_func_in_shader (func, shader) {
       pco_foreach_instr_in_func (vec, func) {
          if (vec->op != PCO_OP_VEC)
-            continue;
-
-         /* Can't shrink if has collated elems. */
-         if (!only_uncollated_elems(vec))
             continue;
 
          pco_ref *pdest = &vec->dest[0];
@@ -740,9 +726,20 @@ bool pco_shrink_vecs(pco_shader *shader)
          if (chans_used == chans)
             continue;
 
+         /* Sources may be collated, so only cut at a source boundary. */
+         unsigned num_srcs = 0;
+         unsigned chans_kept = 0;
+         while (chans_kept < chans_used) {
+            assert(num_srcs < vec->num_srcs);
+            chans_kept += pco_ref_get_chans(vec->src[num_srcs++]);
+         }
+
+         if (num_srcs == vec->num_srcs)
+            continue;
+
          /* Update the vec. */
-         vec->num_srcs = chans_used;
-         *pdest = pco_ref_chans(*pdest, chans_used);
+         vec->num_srcs = num_srcs;
+         *pdest = pco_ref_chans(*pdest, chans_kept);
 
          progress = true;
       }
