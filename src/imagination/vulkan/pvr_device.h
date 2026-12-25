@@ -46,6 +46,9 @@ struct pvr_rt_cache_entry;
 /* Render targets nobody uses that the device keeps for later renders. */
 #define PVR_RT_CACHE_MAX_IDLE 32U
 
+/* Control stream BOs (PVR_CMD_BUFFER_CSB_BO_SIZE) that the device keeps. */
+#define PVR_CSB_BO_CACHE_MAX 128U
+
 struct pvr_compute_query_shader {
    struct pvr_suballoc_bo *usc_bo;
 
@@ -185,6 +188,13 @@ struct pvr_device {
    simple_mtx_t rt_cache_mtx;
    struct list_head rt_cache;
    uint32_t rt_cache_idle;
+
+   /* XCLIPSE: control stream BOs of command buffers that were reset. Every sub-command needs one
+    * and creating, mapping and freeing it takes about ten kernel calls.
+    */
+   simple_mtx_t csb_bo_mtx;
+   struct list_head csb_bos;
+   uint32_t csb_bo_count;
 
    /* Data Source for GPU tracing */
    struct pvr_ds_device ds;

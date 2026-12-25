@@ -39,6 +39,7 @@
 
 #include "hwdef/rogue_hw_utils.h"
 #include "pvr_bo.h"
+#include "pvr_env.h"
 #include "pvr_debug.h"
 #include "pvr_device.h"
 #include "pvr_dump.h"
@@ -349,7 +350,7 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
    struct pvr_bo *pvr_bo;
    VkResult result;
 
-   if (getenv("PVR_SRV_TRACE_ALLOC_CALLER")) {
+   if (pvr_env_once("PVR_SRV_TRACE_ALLOC_CALLER")) {
       Dl_info info;
       void *caller = __builtin_return_address(0);
       if (dladdr(caller, &info)) {

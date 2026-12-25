@@ -64,6 +64,7 @@
 #include "util/log.h"
 #include "util/macros.h"
 #include "vk_log.h"
+#include "pvr_env.h"
 
 #define vk_bridge_err(vk_err, bridge_func, bridge_ret)  \
    vk_errorf(NULL,                                      \
@@ -147,7 +148,7 @@ static int pvr_srv_bridge_call(int fd,
       .out_data_size = output_buffer_size,
    };
 
-   if (getenv("PVR_SRV_TRACE_BRIDGES"))
+   if (pvr_env_once("PVR_SRV_TRACE_BRIDGES"))
       fprintf(stderr,
               "pvr-srv-bridge: group=%u function=%u in=%u out=%u\n",
               bridge_id,
@@ -604,7 +605,7 @@ VkResult pvr_srv_alloc_pmr(int fd,
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   if (getenv("PVR_SRV_TRACE_ALLOC_SIZES"))
+   if (pvr_env_once("PVR_SRV_TRACE_ALLOC_SIZES"))
       fprintf(stderr, "pvr-srv-alloc-pmr: size=%lu block_size=%lu phy_blocks=%u virt_blocks=%u flags=0x%lx\n",
               (unsigned long)size, (unsigned long)block_size, phy_blocks, virt_blocks, (unsigned long)flags);
 
@@ -754,7 +755,7 @@ VkResult pvr_srv_physmem_import_dmabuf(int fd,
                      &in,
                      &out);
    if (result || out.eError != PVR_SRV_OK) {
-      if (getenv("PVR_SRV_TRACE_BRIDGES"))
+      if (pvr_env_once("PVR_SRV_TRACE_BRIDGES"))
          fprintf(stderr, "pvr-srv-bridge: dma-buf import: rc %d errno %d eError %u\n",
                  result, errno, out.eError);
       return vk_bridge_err(VK_ERROR_INVALID_EXTERNAL_HANDLE,
@@ -1008,7 +1009,7 @@ VkResult pvr_srv_rgx_submit_transfer2(int fd,
                                       int32_t *const update_fence_3d_out)
 {
 #if PVR_SRV_DDK_VERSION == 113
-   if (!getenv("PVR_T220_ENABLE_RENDER")) {
+   if (!pvr_env_once("PVR_T220_ENABLE_RENDER")) {
       return vk_errorf(NULL,
                        VK_ERROR_FEATURE_NOT_PRESENT,
                        "RGXTQ SubmitTransfer2 is gated; set PVR_T220_ENABLE_RENDER=1");
@@ -1058,7 +1059,7 @@ VkResult pvr_srv_rgx_submit_transfer2(int fd,
       }
       commands[i] = h64(&cmds113[i]);
       sizes113[i] = sizeof(cmds113[i]);
-      if (getenv("PVR_T220_DUMP_CMD"))
+      if (pvr_env_once("PVR_T220_DUMP_CMD"))
          ddk113_dump_cmd("CMDTRANSFER", &cmds113[i], sizeof(cmds113[i]));
 #else
       commands[i] = h64(fw_command[i]);
@@ -1066,7 +1067,7 @@ VkResult pvr_srv_rgx_submit_transfer2(int fd,
    }
 
 #if PVR_SRV_DDK_VERSION == 113
-   if (getenv("PVR_T220_DRY_KICK")) {
+   if (pvr_env_once("PVR_T220_DRY_KICK")) {
       vk_result = vk_errorf(NULL, VK_ERROR_FEATURE_NOT_PRESENT, "PVR_T220_DRY_KICK=1");
       goto out_free;
    }
@@ -2324,7 +2325,7 @@ VkResult pvr_srv_rgx_kick_render2(int fd,
                                   uint64_t deadline)
 {
 #if PVR_SRV_DDK_VERSION == 113
-   if (!getenv("PVR_T220_ENABLE_RENDER")) {
+   if (!pvr_env_once("PVR_T220_ENABLE_RENDER")) {
       return vk_errorf(NULL,
                        VK_ERROR_FEATURE_NOT_PRESENT,
                        "RGXTA3D KickTA3D2 is ported but unconfirmed on DDK 1.13 "
@@ -2466,7 +2467,7 @@ VkResult pvr_srv_rgx_kick_render2(int fd,
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   if (getenv("PVR_T220_DUMP_CMD")) {
+   if (pvr_env_once("PVR_T220_DUMP_CMD")) {
       ddk113_dump_cmd("CMDTA", &cmd113_ta, sizeof(cmd113_ta));
       if (kick_pr)
          ddk113_dump_cmd("CMD3D_PR", &cmd113_pr, sizeof(cmd113_pr));
@@ -2474,7 +2475,7 @@ VkResult pvr_srv_rgx_kick_render2(int fd,
          ddk113_dump_cmd("CMD3D", &cmd113_frag, sizeof(cmd113_frag));
    }
 
-   if (getenv("PVR_T220_DRY_KICK")) {
+   if (pvr_env_once("PVR_T220_DRY_KICK")) {
       vk_result = vk_errorf(NULL,
                             VK_ERROR_FEATURE_NOT_PRESENT,
                             "PVR_T220_DRY_KICK=1: dumped (if PVR_T220_DUMP_CMD=1 was also set) and returning without the ioctl");

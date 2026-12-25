@@ -249,6 +249,8 @@ void pvr_csb_init(struct pvr_device *device,
                   enum pvr_cmd_stream_type stream_type,
                   struct pvr_csb *csb);
 void pvr_csb_finish(struct pvr_csb *csb);
+struct pvr_bo *pvr_csb_bo_cache_get(struct pvr_device *device);
+void pvr_csb_bo_cache_finish(struct pvr_device *device);
 VkResult pvr_csb_bake(struct pvr_csb *csb, struct list_head *bo_list_out);
 
 #ifdef PVR_PER_ARCH

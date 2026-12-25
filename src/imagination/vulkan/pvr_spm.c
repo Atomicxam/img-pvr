@@ -40,6 +40,9 @@
 #include "vk_alloc.h"
 #include "vk_log.h"
 
+/* Scratch buffers up to this size are reused by renders of any smaller size. */
+#define PVR_SPM_SCRATCH_BUFFER_KEEP_SIZE (16ULL * 1024 * 1024)
+
 struct pvr_spm_scratch_buffer {
    uint32_t ref_count;
    struct pvr_bo *bo;
@@ -186,8 +189,14 @@ VkResult pvr_spm_scratch_buffer_get_buffer(
     * Thus we can safely use the same scratch buffer across multiple
     * framebuffers as the scratch buffer is only used during PRs and only one PR
     * can ever be executed at any one time.
+    *
+    * A bigger buffer than needed works too. Going by the exact size made every
+    * change of render size allocate and clear a new one, 4 MB for a full
+    * screen. Don't hold on to a huge one for small renders, though.
     */
-   if (store->head_ref && store->head_ref->size == size) {
+   if (store->head_ref && store->head_ref->size >= size &&
+       (store->head_ref->size <= PVR_SPM_SCRATCH_BUFFER_KEEP_SIZE ||
+        store->head_ref->size / 4 <= size)) {
       buffer = store->head_ref;
    } else {
       VkResult result;
