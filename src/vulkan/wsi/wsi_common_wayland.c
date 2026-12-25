@@ -192,6 +192,23 @@ struct wsi_wl_surface {
    struct vk_instance *instance;
 };
 
+#define WSI_WL_PRESENT_THREAD_MAX_DAMAGE_RECTS 8
+
+/* T220_PRESENT_THREAD=1 (off by default). See the long comment next to
+ * wsi_wl_present_thread_func() below for the full design and the known
+ * cross-thread wl_surface ordering hazard vs GDK this was built to avoid.
+ * This struct only ever crosses from the application thread to the
+ * worker and back via thrd_create()/thrd_join() (a happens-before edge),
+ * never concurrently accessed by both - no extra lock needed. */
+struct wsi_wl_present_thread_job {
+   VkFence fence;
+   uint32_t image_index;
+   VkResult result;
+   bool full_damage;
+   uint32_t damage_rect_count;
+   VkRectLayerKHR damage_rects[WSI_WL_PRESENT_THREAD_MAX_DAMAGE_RECTS];
+};
+
 struct wsi_wl_swapchain {
    struct wsi_swapchain base;
 
@@ -254,6 +271,12 @@ struct wsi_wl_swapchain {
    } color;
 
    struct wsi_image_timing_request timing_request;
+
+   /* T220_PRESENT_THREAD: at most one deferred present in flight. See
+    * wsi_wl_swapchain_flush_present_thread(). */
+   bool present_thread_pending;
+   thrd_t present_thread;
+   struct wsi_wl_present_thread_job present_thread_job;
 
    struct wsi_wl_image images[0];
 };
@@ -2979,6 +3002,13 @@ wsi_wl_swapchain_wait_for_present2(struct wsi_swapchain *wsi_chain,
    }
 }
 
+/* Defined further below, next to the rest of the T220_PRESENT_THREAD
+ * machinery (needs struct wsi_wl_present_thread_job, already declared
+ * above); forward-declared here because both acquire variants below call
+ * it before that point in the file. */
+static VkResult
+wsi_wl_swapchain_flush_present_thread(struct wsi_wl_swapchain *chain, bool discard);
+
 static VkResult
 wsi_wl_swapchain_acquire_next_image_explicit(struct wsi_swapchain *wsi_chain,
                                              const VkAcquireNextImageInfoKHR *info,
@@ -2992,6 +3022,15 @@ wsi_wl_swapchain_acquire_next_image_explicit(struct wsi_swapchain *wsi_chain,
    /* See comments in queue_present() */
    if (chain->retired)
       return VK_ERROR_OUT_OF_DATE_KHR;
+
+   /* T220_PRESENT_THREAD: flush any deferred present before acquiring.
+    * Doing it here (as early as possible in the next frame) rather than
+    * only in queue_present() is the actual point of the optimization: it
+    * overlaps the GPU fence wait with this frame's CPU prep instead of
+    * serializing them. */
+   VkResult thread_flush_result = wsi_wl_swapchain_flush_present_thread(chain, false);
+   if (thread_flush_result != VK_SUCCESS)
+      return thread_flush_result;
 
    STACK_ARRAY(struct wsi_image*, images, wsi_chain->image_count);
    for (uint32_t i = 0; i < chain->base.image_count; i++)
@@ -3033,6 +3072,12 @@ wsi_wl_swapchain_acquire_next_image_implicit(struct wsi_swapchain *wsi_chain,
    /* See comments in queue_present() */
    if (chain->retired)
       return VK_ERROR_OUT_OF_DATE_KHR;
+
+   /* T220_PRESENT_THREAD: see the explicit variant above for why this is
+    * done here and not only in queue_present(). */
+   VkResult thread_flush_result = wsi_wl_swapchain_flush_present_thread(chain, false);
+   if (thread_flush_result != VK_SUCCESS)
+      return thread_flush_result;
 
    struct wsi_wl_surface *wsi_wl_surface = chain->wsi_wl_surface;
    timespec_from_nsec(&rel_timeout, info->timeout);
@@ -3319,6 +3364,130 @@ set_timestamp(struct wsi_wl_swapchain *chain,
    return true;
 }
 
+/* T220_PRESENT_THREAD=1 (off by default, see proyectos/t220-estable/A-gpu.md
+ * and RUTA-C.md): on kernel 4.19 with pvrsrvkm there is no
+ * DMA_BUF_IOCTL_IMPORT_SYNC_FILE and no syncobj timeline, so nothing but a
+ * CPU-side wait on a VkFence tells the compositor a dma-buf is actually
+ * ready (pvr_wsi.c sets wsi_device::wait_before_present; see
+ * wsi_common_queue_present() in wsi_common.c). That wait alone measures
+ * ~58ms on this GPU and today blocks the app inside vkQueuePresentKHR.
+ *
+ * DESIGN: the worker thread below ONLY ever calls vkWaitForFences. It
+ * never touches wl_display or any wl_surface. Every actual Wayland
+ * request (wl_surface_attach/damage/commit) a deferred frame needs still
+ * happens on the APPLICATION thread - the same thread GDK uses for its
+ * own wl_surface_commit() calls (geometry, opaque region, frame-callback
+ * bookkeeping) on this very same wl_surface. This is deliberate: Mesa's
+ * wl_proxy wrapper only routes *events* to a private queue; it gives no
+ * mutual exclusion between threads issuing *requests* on the same
+ * wl_surface (attach/damage/set_opaque_region/commit all share one
+ * per-object "pending state", and libwayland-client only makes each
+ * individual wl_proxy_marshal call thread-safe, not a multi-call sequence
+ * like attach+damage+commit as a unit). A worker thread that itself
+ * called wl_surface_attach()+commit() could race GDK's main thread
+ * committing its own unrelated pending state - or even destroying the
+ * wl_surface outright, e.g. on window close/hide - in between our
+ * attach() and our commit(): a real protocol-error/use-after-free hazard
+ * that cannot be ruled out without cooperation from GDK, which does not
+ * exist upstream. So instead of presenting from the worker, we only ever
+ * let it wait; the matching attach/damage/commit for that frame is
+ * issued later, synchronously, from THIS thread, at the very start of
+ * the next acquire/present call - i.e. the wait is moved to "the next
+ * acquire", exactly as noted in A-gpu.md. Since app CPU frame-prep on
+ * this hardware (~70-90ms measured) is already longer than the ~58ms GPU
+ * wait, the worker has normally already finished by the time we get
+ * there, so that flush is usually a cheap thrd_join(), not a real wait.
+ *
+ * At most one frame is ever deferred (present_thread_pending): every
+ * acquire and every queue_present flushes (or discards) whatever was
+ * pending before doing anything else for itself.
+ */
+
+static bool
+t220_present_thread_enabled(void)
+{
+   const char *env = getenv("T220_PRESENT_THREAD");
+   return env && strcmp(env, "1") == 0;
+}
+
+static void
+wsi_wl_swapchain_do_deferred_present(struct wsi_wl_swapchain *chain,
+                                     struct wsi_wl_present_thread_job *job)
+{
+   struct wsi_wl_surface *wsi_wl_surface = chain->wsi_wl_surface;
+
+   assert(job->image_index < chain->base.image_count);
+   wl_surface_attach(wsi_wl_surface->wayland_surface.wrapper,
+                     chain->images[job->image_index].wayland_buffer.buffer, 0, 0);
+
+   if (wl_surface_get_version(wsi_wl_surface->wayland_surface.wrapper) >= WL_SURFACE_DAMAGE_BUFFER_SINCE_VERSION) {
+      if (!job->full_damage && job->damage_rect_count > 0) {
+         for (unsigned i = 0; i < job->damage_rect_count; i++) {
+            const VkRectLayerKHR *rect = &job->damage_rects[i];
+            wl_surface_damage_buffer(wsi_wl_surface->wayland_surface.wrapper,
+                                     rect->offset.x, rect->offset.y,
+                                     rect->extent.width, rect->extent.height);
+         }
+      } else {
+         wl_surface_damage_buffer(wsi_wl_surface->wayland_surface.wrapper,
+				  0, 0, INT32_MAX, INT32_MAX);
+      }
+   } else {
+      wl_surface_damage(wsi_wl_surface->wayland_surface.wrapper,
+			0, 0, INT32_MAX, INT32_MAX);
+   }
+
+   wl_surface_commit(wsi_wl_surface->wayland_surface.wrapper);
+   wl_display_flush(wsi_wl_surface->display->wl_display);
+}
+
+static int
+wsi_wl_present_thread_func(void *arg)
+{
+   struct wsi_wl_swapchain *chain = arg;
+   struct wsi_wl_present_thread_job *job = &chain->present_thread_job;
+
+   /* The ONLY thing this thread is allowed to touch: see the big comment
+    * above. No wl_display, no wl_surface, no chain->wsi_wl_surface -
+    * nothing that could race GDK. */
+   job->result = chain->base.wsi->WaitForFences(chain->base.device, 1,
+                                                &job->fence, true, ~0ull);
+   return 0;
+}
+
+/* Flushes (or, if discard, drops) any present deferred by a previous call.
+ * Must be called from the application thread, at the very start of every
+ * acquire_next_image/queue_present/retire/destroy for this swapchain, so
+ * that at most one frame is ever pending and so that this swapchain's
+ * Wayland requests stay strictly ordered relative to whatever else this
+ * same thread does to the same wl_surface (GDK included). */
+static VkResult
+wsi_wl_swapchain_flush_present_thread(struct wsi_wl_swapchain *chain, bool discard)
+{
+   if (!chain->present_thread_pending)
+      return VK_SUCCESS;
+
+   /* thrd_join() is a happens-before edge: safe to read job->result and
+    * friends below without any extra lock. */
+   thrd_join(chain->present_thread, NULL);
+   chain->present_thread_pending = false;
+
+   struct wsi_wl_present_thread_job *job = &chain->present_thread_job;
+
+   if (discard || job->result != VK_SUCCESS) {
+      /* destroy/retire (GDK may already be tearing down this wl_surface -
+       * never risk one more commit on it), or the GPU wait itself failed
+       * (e.g. device lost): never show possibly-undefined memory, and
+       * never touch Wayland for this frame at all. At worst we lose the
+       * single most recent already-rendered-but-undisplayed frame, never
+       * a frame actually shown. */
+      return job->result;
+   }
+
+   wsi_wl_swapchain_do_deferred_present(chain, job);
+   return VK_SUCCESS;
+}
+
 static VkResult
 wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
                                uint32_t image_index,
@@ -3351,8 +3520,46 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
    if (chain->retired)
       return VK_ERROR_OUT_OF_DATE_KHR;
 
+   /* T220_PRESENT_THREAD: enforce "at most one frame pending" - flush
+    * (commit, on THIS thread) or discard whatever the previous call left
+    * deferred before doing anything else for this one. No-op (single
+    * bool check) when nothing is pending, which is the common case when
+    * the feature is off or every previous present already flushed. */
+   VkResult thread_flush_result = wsi_wl_swapchain_flush_present_thread(chain, false);
+   if (thread_flush_result != VK_SUCCESS)
+      return thread_flush_result;
+
    struct wsi_wl_surface *wsi_wl_surface = chain->wsi_wl_surface;
    bool mode_fifo = chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR;
+
+   /* Eligible to defer the wait_before_present fence wait (see the design
+    * comment above wsi_wl_present_thread_func()) only for plain MAILBOX /
+    * IMMEDIATE presents with nothing that needs the result of this
+    * present to be known synchronously: no present_id wait, no FIFO
+    * protocol object at all (sidesteps the FIFO<->MAILBOX transition
+    * wait-barrier logic below entirely), no explicit sync (not expected
+    * on this kernel anyway), no timing request, no tracing. */
+   const bool present_thread_eligible =
+      chain->base.wsi->wait_before_present &&
+      !chain->base.image_info.explicit_sync &&
+      !mode_fifo &&
+      !chain->fifo &&
+      present_id == 0 &&
+      !chain->timing_request.serial &&
+      !util_perfetto_is_tracing_enabled() &&
+      t220_present_thread_enabled();
+
+   if (chain->base.wsi->wait_before_present && !present_thread_eligible) {
+      /* wsi_common.c skipped its own wait_before_present wait for this
+       * swapchain (see wsi_wl_surface_create_swapchain() setting
+       * chain->base.present_wait_owned_by_backend) because we might defer
+       * it ourselves. This particular present isn't eligible for that:
+       * do the exact same synchronous wait upstream would have done,
+       * right here, before touching anything Wayland below. */
+      chain->base.wsi->WaitForFences(chain->base.device, 1,
+                                     &chain->base.fences[image_index],
+                                     true, ~0ull);
+   }
 
    if (chain->buffer_type == WSI_WL_BUFFER_SHM_MEMCPY) {
       struct wsi_wl_image *image = &chain->images[image_index];
@@ -3388,6 +3595,54 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
                                                         image->wl_syncobj_timeline[WSI_ES_RELEASE],
                                                         (uint32_t)(release_point >> 32),
                                                         (uint32_t)(release_point & 0xffffffff));
+   }
+
+   if (present_thread_eligible) {
+      /* Defer: hand the fence off to the worker and return to the caller
+       * right away. The actual wl_surface_attach/damage/commit for this
+       * image happens later, on this same thread, from the flush at the
+       * top of the next acquire/present call (see the big design comment
+       * above). Everything below mirrors, synchronously, exactly what
+       * the non-deferred path does EXCEPT the Wayland requests and the
+       * fence wait itself - both of which move into the worker/flush. */
+      struct wsi_wl_present_thread_job *job = &chain->present_thread_job;
+      job->image_index = image_index;
+      job->fence = chain->base.fences[image_index];
+      job->result = VK_ERROR_UNKNOWN; /* overwritten by the worker before join() returns */
+
+      if (damage && damage->pRectangles && damage->rectangleCount > 0 &&
+          damage->rectangleCount <= WSI_WL_PRESENT_THREAD_MAX_DAMAGE_RECTS) {
+         job->full_damage = false;
+         job->damage_rect_count = damage->rectangleCount;
+         for (unsigned i = 0; i < damage->rectangleCount; i++) {
+            assert(damage->pRectangles[i].layer == 0);
+            job->damage_rects[i] = damage->pRectangles[i];
+         }
+      } else {
+         /* No damage info, or more rects than this experiment carries
+          * across threads: fall back to full damage - always correct. */
+         job->full_damage = true;
+         job->damage_rect_count = 0;
+      }
+
+      if (thrd_create(&chain->present_thread, wsi_wl_present_thread_func,
+                      chain) == thrd_success) {
+         chain->present_thread_pending = true;
+      } else {
+         /* Couldn't spawn a thread (e.g. OOM): fall back to doing exactly
+          * what upstream does, synchronously, right now. Not the fast
+          * path, but always correct. */
+         chain->base.wsi->WaitForFences(chain->base.device, 1, &job->fence,
+                                        true, ~0ull);
+         wsi_wl_swapchain_do_deferred_present(chain, job);
+      }
+
+      chain->images[image_index].busy = true;
+      /* mode_fifo is false here (guaranteed by present_thread_eligible):
+       * any subsequent presentation in FIFO can replace this image. */
+      chain->legacy_fifo_ready = true;
+      memset(&chain->timing_request, 0, sizeof(chain->timing_request));
+      return VK_SUCCESS;
    }
 
    assert(image_index < chain->base.image_count);
@@ -3783,6 +4038,14 @@ wsi_wl_swapchain_destroy(struct wsi_swapchain *wsi_chain,
 {
    struct wsi_wl_swapchain *chain = (struct wsi_wl_swapchain *)wsi_chain;
 
+   /* T220_PRESENT_THREAD: always discard here, never commit - this destroy
+    * call may itself be happening because the app (GDK) is tearing down
+    * the underlying wl_surface right now; one more commit on our part
+    * would be exactly the cross-thread/teardown race the whole design
+    * avoids. Normally this is already a no-op: retire (above) or the last
+    * acquire/present already flushed it. */
+   wsi_wl_swapchain_flush_present_thread(chain, true);
+
    wsi_wl_swapchain_images_free(chain);
    wsi_wl_swapchain_chain_free(chain, pAllocator);
 
@@ -3815,6 +4078,13 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
        * concurrently with this function. Next call to acquire or present will immediately
        * return OUT_OF_DATE. */
       old_chain->retired = true;
+      /* T220_PRESENT_THREAD: this driver never lets a retired swapchain
+       * present again (see the OUT_OF_DATE check above and in
+       * queue_present/acquire), so any frame this old chain deferred can
+       * never be flushed through the normal path - discard it now rather
+       * than leave a thread racing the surface's teardown, or outliving
+       * old_chain's own memory until some later vkDestroySwapchainKHR. */
+      wsi_wl_swapchain_flush_present_thread(old_chain, true);
    }
 
    /* We need to allocate the chain handle early, since display initialization code relies on it.
@@ -3963,6 +4233,13 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    if (result != VK_SUCCESS)
       goto fail;
    chain->base.sw = use_sw;
+   /* T220_PRESENT_THREAD: whenever this device needs the generic
+    * wait_before_present fence wait at all (PowerVR on kernel 4.19, see
+    * pvr_wsi.c), this backend's queue_present() owns it from here on -
+    * either synchronously (identical to upstream, when not eligible to
+    * defer or when T220_PRESENT_THREAD is unset) or deferred to a worker
+    * thread. See the design comment above wsi_wl_present_thread_func(). */
+   chain->base.present_wait_owned_by_backend = wsi_device->wait_before_present;
 
    bool alpha = pCreateInfo->compositeAlpha ==
                       VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;

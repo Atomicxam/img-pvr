@@ -2983,10 +2983,14 @@ wsi_common_queue_present(const struct wsi_device *wsi,
 #endif
       }
 
-      if (swapchain->sw || wsi->wait_before_present) {
+      if (swapchain->sw ||
+          (wsi->wait_before_present && !swapchain->present_wait_owned_by_backend)) {
          wsi->WaitForFences(vk_device_to_handle(dev),
                             1, &swapchain->fences[image_index], true, ~0ull);
       }
+      /* else: swapchain->present_wait_owned_by_backend - the backend's
+       * queue_present() below is responsible for this wait itself (see
+       * wsi_common_wayland.c / T220_PRESENT_THREAD). */
 
       const VkPresentRegionKHR *region = NULL;
       if (regions && regions->pRegions)

@@ -228,6 +228,17 @@ struct wsi_swapchain {
    /* CPU-image presentation for this swapchain: wsi->sw, or an X11 fallback (x11_sw_fallback). */
    bool sw;
 
+   /* T220 (SM-T220, PowerVR GE8320, kernel 4.19 pvrsrvkm; see
+    * proyectos/t220-estable/RUTA-C.md): when wsi->wait_before_present is
+    * true, the generic wsi_common_queue_present() normally does a
+    * synchronous vkWaitForFences() right before calling
+    * swapchain->queue_present(). If this is true, the backend has taken
+    * over that responsibility entirely (synchronously or deferred to a
+    * worker thread, backend's choice per present) - the generic code
+    * must not wait here itself. Off by default; only the Wayland backend
+    * ever sets it today, gated on wsi->wait_before_present. */
+   bool present_wait_owned_by_backend;
+
    VkSwapchainCreateFlagsKHR create_flags;
 
    VkDevice device;
