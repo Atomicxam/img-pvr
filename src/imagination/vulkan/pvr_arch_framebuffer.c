@@ -205,6 +205,12 @@ err_finish_render_targets:
 err_free_render_targets:
    vk_free2(&device->vk.alloc, pAllocator, rstate->render_targets);
 
+   /* Leave the state safe for pvr_render_state_cleanup(). */
+   rstate->ppp_state_bo = NULL;
+   rstate->scratch_buffer = NULL;
+   rstate->render_targets = NULL;
+   rstate->render_targets_count = 0;
+
    return result;
 }
 

@@ -151,6 +151,9 @@ struct pvr_sub_cmd_gfx {
 
    const struct pvr_render_state *rstate;
 
+   /* Holds the RT datasets of a dynamic render. */
+   struct pvr_rt_cache_entry *rt_cache_entry;
+
    struct pvr_render_job job;
 
    struct pvr_suballoc_bo *depth_bias_bo;

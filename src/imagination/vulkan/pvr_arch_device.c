@@ -994,6 +994,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    simple_mtx_init(&device->rs_mtx, mtx_plain);
    list_inithead(&device->render_states);
    simple_mtx_init(&device->rt_cache_mtx, mtx_plain);
+   list_inithead(&device->rt_cache);
 
    *pDevice = pvr_device_to_handle(device);
 
@@ -1089,10 +1090,8 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    simple_mtx_unlock(&device->rs_mtx);
    simple_mtx_destroy(&device->rs_mtx);
 
-   for (uint32_t i = 0; i < PVR_RT_CACHE_SIZE && device->rt_cache[i]; i++) {
-      pvr_render_targets_fini(&device->rt_cache[i]->render_target, 1);
-      vk_free(&device->vk.alloc, device->rt_cache[i]);
-   }
+   pvr_rt_cache_trim(device, 0);
+   assert(list_is_empty(&device->rt_cache));
    simple_mtx_destroy(&device->rt_cache_mtx);
 
    pvr_device_dummy_rt_finish(device);

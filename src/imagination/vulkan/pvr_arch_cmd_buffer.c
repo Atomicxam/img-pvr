@@ -147,6 +147,7 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
          pvr_bo_free(cmd_buffer->device, sub_cmd->gfx.multiview_ctrl_stream);
          pvr_bo_suballoc_free(sub_cmd->gfx.depth_bias_bo);
          pvr_bo_suballoc_free(sub_cmd->gfx.scissor_bo);
+         pvr_rt_cache_put(cmd_buffer->device, sub_cmd->gfx.rt_cache_entry);
          if (sub_cmd->is_dynamic_render && !secondary_cont) {
             pvr_rstate_entry_remove(cmd_buffer->device, sub_cmd->gfx.rstate);
             pvr_dynamic_render_info_destroy(cmd_buffer->device,
@@ -1636,55 +1637,6 @@ static inline VkResult pvr_render_targets_datasets_create(
    const struct pvr_renderpass_hwsetup_render *hw_render,
    struct pvr_render_target *render_target);
 
-/* XCLIPSE: the device's render target for a dynamic render of this size, or NULL when the cache
- * is full (the render then builds its own datasets, as before).
- */
-static struct pvr_render_target *
-pvr_rt_cache_get(struct pvr_device *device,
-                 const struct pvr_render_state *rstate,
-                 const struct pvr_renderpass_hwsetup_render *hw_render)
-{
-   struct pvr_render_target *render_target = NULL;
-
-   simple_mtx_lock(&device->rt_cache_mtx);
-
-   for (uint32_t i = 0; i < PVR_RT_CACHE_SIZE; i++) {
-      struct pvr_rt_cache_entry *entry = device->rt_cache[i];
-
-      if (!entry) {
-         entry = vk_zalloc(&device->vk.alloc,
-                           sizeof(*entry),
-                           8,
-                           VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
-         if (!entry)
-            break;
-
-         if (pthread_mutex_init(&entry->render_target.mutex, NULL)) {
-            vk_free(&device->vk.alloc, entry);
-            break;
-         }
-
-         entry->width = rstate->width;
-         entry->height = rstate->height;
-         entry->layers = rstate->layers;
-         entry->sample_count = hw_render->sample_count;
-         device->rt_cache[i] = entry;
-      } else if (entry->width != rstate->width ||
-                 entry->height != rstate->height ||
-                 entry->layers != rstate->layers ||
-                 entry->sample_count != hw_render->sample_count) {
-         continue;
-      }
-
-      render_target = &entry->render_target;
-      break;
-   }
-
-   simple_mtx_unlock(&device->rt_cache_mtx);
-
-   return render_target;
-}
-
 static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                                          struct pvr_cmd_buffer *cmd_buffer,
                                          struct pvr_sub_cmd_gfx *sub_cmd)
@@ -1837,8 +1789,16 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
    }
 
    render_target = NULL;
-   if (cmd_buffer->state.current_sub_cmd->is_dynamic_render)
-      render_target = pvr_rt_cache_get(cmd_buffer->device, rstate, hw_render);
+   if (cmd_buffer->state.current_sub_cmd->is_dynamic_render) {
+      assert(!sub_cmd->rt_cache_entry);
+      sub_cmd->rt_cache_entry = pvr_rt_cache_get(cmd_buffer->device,
+                                                 rstate->width,
+                                                 rstate->height,
+                                                 rstate->layers,
+                                                 hw_render->sample_count);
+      if (sub_cmd->rt_cache_entry)
+         render_target = &sub_cmd->rt_cache_entry->render_target;
+   }
 
    if (render_target) {
       /* A resumed render finds the datasets its first part created. */
@@ -3534,8 +3494,18 @@ static inline VkResult pvr_render_targets_datasets_create(
                                                      hw_render->sample_count,
                                                      layers,
                                                      &rt_dataset);
+      if (result != VK_SUCCESS && pvr_rt_cache_trim(device, 0)) {
+         result = pvr_arch_render_target_dataset_create(device,
+                                                        rstate->width,
+                                                        rstate->height,
+                                                        hw_render->sample_count,
+                                                        layers,
+                                                        &rt_dataset);
+      }
       if (result != VK_SUCCESS) {
-         pvr_render_targets_datasets_destroy(render_target);
+         /* The datasets of the other views may be in use by other renders;
+          * they go away with the render target.
+          */
          pthread_mutex_unlock(&render_target->mutex);
          return result;
       }
@@ -5134,7 +5104,7 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
          dr_info->hw_render.tile_buffers_count);
       if (result != VK_SUCCESS) {
          vk_command_buffer_set_error(&cmd_buffer->vk, result);
-         goto err_destroy_dynamic_render_info;
+         goto err_cleanup_render_state;
       }
    }
 
@@ -5170,7 +5140,7 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
                                         &dr_info->hw_render);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd_buffer->vk, result);
-      goto err_cleanup_tile_buffers;
+      goto err_cleanup_render_state;
    }
 
    result =
@@ -5189,8 +5159,9 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
                                         &cmd_buffer->vk.pool->alloc,
                                         &dr_info->hw_render.load_op_state);
    if (result != VK_SUCCESS) {
+      /* The sub-command owns the render state and dr_info by now. */
       vk_command_buffer_set_error(&cmd_buffer->vk, result);
-      goto err_cleanup_render_state;
+      return;
    }
 
    pvr_perform_start_of_render_clears(cmd_buffer, resume);
@@ -5198,12 +5169,11 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
    return;
 
 err_cleanup_render_state:
-   pvr_render_state_cleanup(device, &device->vk.alloc, state->render_pass_info.rstate);
-
-err_cleanup_tile_buffers:
-   pvr_device_free_tile_buffer_state(device);
-
-err_destroy_dynamic_render_info:
+   /* The tile buffers stay: they belong to the device and other renders may
+    * be using them.
+    */
+   pvr_rstate_entry_remove(device, state->render_pass_info.rstate);
+   state->render_pass_info.rstate = NULL;
    pvr_dynamic_render_info_destroy(device, cmd_buffer, dr_info);
 }
 
