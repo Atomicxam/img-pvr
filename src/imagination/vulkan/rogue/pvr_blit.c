@@ -1172,6 +1172,20 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
       /* An odd row pitch needs the PBE double stride clip blit, whose FAST_2D
        * control stream faults the IPF on the DDK 1.11 firmware. Write such
        * buffers one row at a time instead; a single row takes any stride.
+       *
+       * Measured on the 1.13 firmware (GE8320, 25 Dec 2026), because one
+       * transfer per row is expensive -- phoc reading back a 361x397 window
+       * thumbnail queues 397 jobs and takes 20.7ms:
+       *  - letting the double stride clip blit run gave the wrong pixels and
+       *    raised one HWR, so this workaround is still needed here;
+       *  - grouping tightly packed rows side by side into a single one-row
+       *    destination (one 1:1 rect mapping per row, with the row count kept
+       *    even so the grouped stride stays even) does cut the job count by
+       *    2-4x, but the result differed byte for byte from the one-row-per-
+       *    transfer output for 801x600, 361x397 and 121x300, so several rect
+       *    mappings per source do not survive this path either.
+       * The cheap fix is on the caller side: an even destination row length
+       * (zink pads its readback staging buffer) takes a single transfer.
        */
       const bool split_rows = (dst_surface.stride & 1U) &&
                               dst_rect.extent.height > 1U &&
