@@ -5535,6 +5535,35 @@ pvr_arch_cmd_buffer_add_transfer_cmd(struct pvr_cmd_buffer *cmd_buffer,
 
    list_addtail(&transfer_cmd->link, sub_cmd->transfer_cmds);
 
+   static int trace = -1;
+
+   if (unlikely(trace < 0))
+      trace = debug_get_bool_option("PVR_TRACE_TRANSFER", false);
+
+   if (unlikely(trace)) {
+      static uint32_t n = 0;
+      fprintf(stderr,
+              "T%u flags=%08x src=%ux%u st=%u lay=%u fmt=%u -> dst=%ux%u st=%u lay=%u fmt=%u"
+              " srect=%d,%d %ux%u drect=%d,%d %ux%u\n",
+              n++, transfer_cmd->flags,
+              transfer_cmd->source_count ? transfer_cmd->sources[0].surface.width : 0,
+              transfer_cmd->source_count ? transfer_cmd->sources[0].surface.height : 0,
+              transfer_cmd->source_count ? transfer_cmd->sources[0].surface.stride : 0,
+              transfer_cmd->source_count ? transfer_cmd->sources[0].surface.mem_layout : 0,
+              transfer_cmd->source_count ? transfer_cmd->sources[0].surface.vk_format : 0,
+              transfer_cmd->dst.width, transfer_cmd->dst.height,
+              transfer_cmd->dst.stride, transfer_cmd->dst.mem_layout,
+              transfer_cmd->dst.vk_format,
+              transfer_cmd->source_count ? transfer_cmd->sources[0].mappings[0].src_rect.offset.x : 0,
+              transfer_cmd->source_count ? transfer_cmd->sources[0].mappings[0].src_rect.offset.y : 0,
+              transfer_cmd->source_count ? transfer_cmd->sources[0].mappings[0].src_rect.extent.width : 0,
+              transfer_cmd->source_count ? transfer_cmd->sources[0].mappings[0].src_rect.extent.height : 0,
+              transfer_cmd->source_count ? transfer_cmd->sources[0].mappings[0].dst_rect.offset.x : 0,
+              transfer_cmd->source_count ? transfer_cmd->sources[0].mappings[0].dst_rect.offset.y : 0,
+              transfer_cmd->source_count ? transfer_cmd->sources[0].mappings[0].dst_rect.extent.width : 0,
+              transfer_cmd->source_count ? transfer_cmd->sources[0].mappings[0].dst_rect.extent.height : 0);
+   }
+
    return VK_SUCCESS;
 }
 
