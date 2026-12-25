@@ -33,6 +33,7 @@
 #include "pvr_srv_sync_prim.h"
 #include "pvr_winsys.h"
 #include "util/macros.h"
+#include "util/simple_mtx.h"
 #include "util/vma.h"
 
 /*******************************************
@@ -106,7 +107,12 @@ struct pvr_srv_winsys {
    struct pvr_winsys_vma *usc_vma;
    struct pvr_winsys_vma *general_vma;
 
-   struct pvr_srv_sync_prim_ctx sync_prim_ctx;
+   /* Sync prim blocks, added on demand and kept until the winsys goes away.
+    * Entries never move: every sync prim points to the block it came from.
+    */
+   simple_mtx_t sync_prim_mtx;
+   uint32_t sync_prim_ctx_count;
+   struct pvr_srv_sync_prim_ctx sync_prim_ctx[PVR_SRV_SYNC_PRIM_MAX_BLOCKS];
 };
 
 /*******************************************

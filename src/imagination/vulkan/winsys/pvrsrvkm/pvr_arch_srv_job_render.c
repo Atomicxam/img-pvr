@@ -402,8 +402,10 @@ VkResult PVR_PER_ARCH(srv_render_target_dataset_create)(
 
    for (uint32_t i = 0; i < ARRAY_SIZE(srv_rt_dataset->rt_datas); i++) {
       srv_rt_dataset->rt_datas[i].sync_prim = pvr_srv_sync_prim_alloc(srv_ws);
-      if (!srv_rt_dataset->rt_datas[i].sync_prim)
+      if (!srv_rt_dataset->rt_datas[i].sync_prim) {
+         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
          goto err_srv_sync_prim_free;
+      }
    }
 
    srv_rt_dataset->base.ws = ws;
