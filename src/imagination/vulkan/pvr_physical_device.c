@@ -921,7 +921,8 @@ static bool pvr_physical_device_get_properties(
 
       /* Vulkan 1.1 / VK_KHR_robustness2 */
       .robustStorageBufferAccessSizeAlignment = PVR_STORAGE_BUFFER_OFFSET_ALIGNMENT,
-      .robustUniformBufferAccessSizeAlignment = PVR_STORAGE_BUFFER_OFFSET_ALIGNMENT,
+      .robustUniformBufferAccessSizeAlignment =
+         PVR_UNIFORM_BUFFER_OFFSET_ALIGNMENT,
 
       /* Vulkan 1.2 / VK_KHR_shader_float_controls */
       .denormBehaviorIndependence =

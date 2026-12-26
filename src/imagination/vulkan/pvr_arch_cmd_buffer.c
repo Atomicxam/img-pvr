@@ -3261,9 +3261,13 @@ void PVR_PER_ARCH(CmdBindDescriptorSets2KHR)(VkCommandBuffer commandBuffer,
             pipeline_layout->set_layouts[desc_set]);
 
       for (unsigned u = 0; u < set_layout->dynamic_buffer_count; ++u) {
-         set->dynamic_buffers[u].offset =
+         const uint32_t offset =
             has_dyn_offs ? pBindDescriptorSetsInfo->pDynamicOffsets[dyn_off++]
                          : 0;
+
+         /* Null buffers have no size and must not be offset. */
+         set->dynamic_buffers[u].offset =
+            set->dynamic_buffers[u].size ? offset : 0;
       }
 
       if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS) {

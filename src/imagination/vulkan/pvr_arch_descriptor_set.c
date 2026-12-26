@@ -19,8 +19,29 @@
 #include "pvr_physical_device.h"
 #include "pvr_sampler.h"
 
+/* With robust buffer access the shader reads the first bytes of the buffer when
+ * an access is out of bounds, so point null uniform buffers at a page of zeroes
+ * (with a size of zero) instead of testing for null on every load.
+ */
+static struct pvr_buffer_descriptor
+null_buffer_desc(const struct pvr_device *device,
+                 const struct pvr_descriptor_set_layout_binding *binding)
+{
+   const bool is_ubo =
+      binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+      binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+
+   if (!is_ubo || !device->vk.enabled_features.robustBufferAccess)
+      return (struct pvr_buffer_descriptor){ 0 };
+
+   return (struct pvr_buffer_descriptor){
+      .addr = device->null_state.zero_bo->vma->dev_addr.addr,
+   };
+}
+
 static void
-write_buffer(const struct pvr_descriptor_set *set,
+write_buffer(const struct pvr_device *device,
+             const struct pvr_descriptor_set *set,
              const VkDescriptorBufferInfo *buffer_info,
              const struct pvr_descriptor_set_layout_binding *binding,
              uint32_t elem)
@@ -29,7 +50,9 @@ write_buffer(const struct pvr_descriptor_set *set,
    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
 
    if (buffer_info->buffer == VK_NULL_HANDLE) {
-      memset(desc_mapping, 0, sizeof(struct pvr_buffer_descriptor));
+      const struct pvr_buffer_descriptor null_desc =
+         null_buffer_desc(device, binding);
+      memcpy(desc_mapping, &null_desc, sizeof(null_desc));
       return;
    }
 
@@ -50,7 +73,8 @@ write_buffer(const struct pvr_descriptor_set *set,
 }
 
 static void
-write_dynamic_buffer(struct pvr_descriptor_set *set,
+write_dynamic_buffer(const struct pvr_device *device,
+                     struct pvr_descriptor_set *set,
                      const VkDescriptorBufferInfo *buffer_info,
                      const struct pvr_descriptor_set_layout_binding *binding,
                      uint32_t elem)
@@ -61,7 +85,7 @@ write_dynamic_buffer(struct pvr_descriptor_set *set,
       &set->dynamic_buffers[desc_offset];
 
    if (buffer_info->buffer == VK_NULL_HANDLE) {
-      memset(desc_mapping, 0, sizeof(*desc_mapping));
+      *desc_mapping = null_buffer_desc(device, binding);
       return;
    }
 
@@ -314,7 +338,7 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
          for (uint32_t j = 0; j < write->descriptorCount; j++) {
-            write_buffer(set,
+            write_buffer(device, set,
                          &write->pBufferInfo[j],
                          binding,
                          write->dstArrayElement + j);
@@ -324,7 +348,7 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
          for (uint32_t j = 0; j < write->descriptorCount; j++) {
-            write_dynamic_buffer(set,
+            write_dynamic_buffer(device, set,
                                  &write->pBufferInfo[j],
                                  binding,
                                  write->dstArrayElement + j);
@@ -493,7 +517,7 @@ void PVR_PER_ARCH(UpdateDescriptorSetWithTemplate)(
             const VkDescriptorBufferInfo *info =
                (const VkDescriptorBufferInfo *)(data + j * entry->stride);
 
-            write_buffer(set, info, layout_binding, entry->array_element + j);
+            write_buffer(device, set, info, layout_binding, entry->array_element + j);
          }
          break;
 
@@ -503,7 +527,7 @@ void PVR_PER_ARCH(UpdateDescriptorSetWithTemplate)(
             const VkDescriptorBufferInfo *info =
                (const VkDescriptorBufferInfo *)(data + j * entry->stride);
 
-            write_dynamic_buffer(set,
+            write_dynamic_buffer(device, set,
                                  info,
                                  layout_binding,
                                  entry->array_element + j);
@@ -638,7 +662,7 @@ void PVR_PER_ARCH(push_descriptor_set_update)(
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
          for (uint32_t j = 0; j < write->descriptorCount; j++) {
-            write_buffer(set,
+            write_buffer(device, set,
                          &write->pBufferInfo[j],
                          binding,
                          write->dstArrayElement + j);
@@ -648,7 +672,7 @@ void PVR_PER_ARCH(push_descriptor_set_update)(
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
          for (uint32_t j = 0; j < write->descriptorCount; j++) {
-            write_dynamic_buffer(set,
+            write_dynamic_buffer(device, set,
                                  &write->pBufferInfo[j],
                                  binding,
                                  write->dstArrayElement + j);
@@ -756,7 +780,7 @@ void PVR_PER_ARCH(push_descriptor_set_update_template)(
             const VkDescriptorBufferInfo *info =
                (const VkDescriptorBufferInfo *)(data + j * entry->stride);
 
-            write_buffer(set, info, layout_binding, entry->array_element + j);
+            write_buffer(device, set, info, layout_binding, entry->array_element + j);
          }
          break;
 
@@ -766,7 +790,7 @@ void PVR_PER_ARCH(push_descriptor_set_update_template)(
             const VkDescriptorBufferInfo *info =
                (const VkDescriptorBufferInfo *)(data + j * entry->stride);
 
-            write_dynamic_buffer(set,
+            write_dynamic_buffer(device, set,
                                  info,
                                  layout_binding,
                                  entry->array_element + j);
