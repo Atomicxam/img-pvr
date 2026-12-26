@@ -16,6 +16,7 @@
 #include "pco.h"
 #include "pco_internal.h"
 #include "pvr_limits.h"
+#include "util/format/u_format.h"
 
 #include <stdio.h>
 
@@ -288,9 +289,67 @@ static void gather_fs_data(nir_shader *nir, pco_data *data)
 
    data->fs.uses.fbfetch = nir->info.fs.uses_fbfetch_output;
    data->fs.uses.fbfetch |= data->fs.meta_present.color_write_enable;
+   data->fs.uses.fbfetch |= data->fs.uses.keeps_dst;
 
    data->fs.uses.sample_shading |= nir->info.fs.uses_sample_shading;
    data->fs.uses.sample_shading |= data->fs.uses.sample_locations;
+}
+
+/**
+ * \brief Checks for color attachments that the shader leaves as they are.
+ *
+ * That happens when it has no output for them or when the color write mask is
+ * zero. There is no framebuffer fetch then, but the object can't be treated as
+ * opaque either: the hardware would drop everything that is behind it.
+ *
+ * \param[in] nir NIR shader, before blending is lowered.
+ * \param[in] fs Fragment shader data.
+ * \return True if an attachment is not written.
+ */
+static bool fs_keeps_dst(nir_shader *nir, const pco_fs_data *fs)
+{
+   uint32_t stored = 0;
+
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            gl_frag_result location;
+
+            if (intr->intrinsic == nir_intrinsic_store_output) {
+               location = nir_intrinsic_io_semantics(intr).location;
+            } else if (intr->intrinsic == nir_intrinsic_store_deref) {
+               nir_variable *var = nir_intrinsic_get_var(intr, 0);
+               if (!var || var->data.mode != nir_var_shader_out)
+                  continue;
+               location = var->data.location;
+            } else {
+               continue;
+            }
+
+            if (location >= FRAG_RESULT_DATA0 && location <= FRAG_RESULT_DATA7)
+               stored |= BITFIELD_BIT(location - FRAG_RESULT_DATA0);
+         }
+      }
+   }
+
+   for (unsigned u = 0; u < 8; ++u) {
+      enum pipe_format format = fs->output_formats[FRAG_RESULT_DATA0 + u];
+
+      if (format == PIPE_FORMAT_NONE ||
+          fs->z_replicate == FRAG_RESULT_DATA0 + u)
+         continue;
+
+      if (!(stored & BITFIELD_BIT(u)) ||
+          !(fs->blend_opts.rt[u].colormask &
+            util_format_colormask(util_format_description(format))))
+         return true;
+   }
+
+   return false;
 }
 
 static void gather_vs_xfb_data(nir_shader *nir, pco_vs_data *vs_data)
@@ -1057,6 +1116,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       if (!internal && !data->fs.trivial_ms)
          NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage);
+
+      if (!internal)
+         data->fs.uses.keeps_dst = fs_keeps_dst(nir, &data->fs);
 
       NIR_PASS(_, nir, nir_lower_blend, &data->fs.blend_opts);
 

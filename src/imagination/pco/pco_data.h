@@ -123,6 +123,7 @@ typedef struct _pco_fs_data {
       bool pntc; /** Whether the shader uses point coord. */
       bool phase_change; /** Whether the shader does a phase change. */
       bool fbfetch; /** Whether the shader fetches from the framebuffer. */
+      bool keeps_dst; /** Whether an attachment is left unwritten. */
       bool depth_feedback;
       bool discard;
       bool sample_shading;
