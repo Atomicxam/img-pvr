@@ -29,12 +29,21 @@
 
 #include "pvr_winsys.h"
 #include "util/macros.h"
+#include "util/simple_mtx.h"
 #include "vk_sync.h"
 
 struct vk_device;
 
 struct pvr_srv_sync {
    struct vk_sync base;
+
+   /* Protects everything below. Several threads can wait on the same sync, and
+    * whoever sees it signal first closes the fd. Never held while blocking.
+    */
+   simple_mtx_t mtx;
+
+   /* Changes every time the payload does. */
+   uint32_t payload_id;
 
    /* Cached version of completion. */
    bool signaled;
@@ -46,6 +55,7 @@ extern const struct vk_sync_type pvr_srv_sync_type;
 
 void pvr_srv_sync_finish(struct vk_device *device, struct vk_sync *sync);
 void pvr_srv_set_sync_payload(struct pvr_srv_sync *srv_sync, int payload);
+VkResult pvr_srv_sync_dup_payload(struct pvr_srv_sync *srv_sync, int *fd_out);
 
 static inline bool pvr_sync_type_is_srv_sync(const struct vk_sync_type *type)
 {
