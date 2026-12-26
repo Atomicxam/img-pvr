@@ -1637,6 +1637,50 @@ static inline VkResult pvr_render_targets_datasets_create(
    const struct pvr_renderpass_hwsetup_render *hw_render,
    struct pvr_render_target *render_target);
 
+/**
+ * \brief Returns whether the tiles nothing is drawn to can be left alone.
+ *
+ * That's the case when what a tile has to hold after the render is what its
+ * attachments already hold, so loading and storing it is wasted bandwidth.
+ *
+ * Partial renders that go through the scratch buffer are excluded: it wouldn't
+ * have the contents of the tiles that were skipped.
+ */
+static bool
+pvr_sub_cmd_gfx_skips_empty_tiles(const struct pvr_cmd_buffer *cmd_buffer,
+                                  const struct pvr_sub_cmd_gfx *sub_cmd)
+{
+   const struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
+   const struct pvr_renderpass_hwsetup_render *hw_render =
+      pvr_arch_pass_info_get_hw_render(info, sub_cmd->hw_render_idx);
+
+   if (hw_render->requires_frag_pr || sub_cmd->barrier_store ||
+       sub_cmd->barrier_load || info->suspend || info->resume) {
+      return false;
+   }
+
+   if (info->rstate->layers != 1 || hw_render->view_mask != 1 ||
+       hw_render->sample_count != 1) {
+      return false;
+   }
+
+   if (!hw_render->color_init_count || !hw_render->load_op_state)
+      return false;
+
+   for (uint32_t i = 0; i < hw_render->color_init_count; i++) {
+      if (hw_render->color_init[i].op != VK_ATTACHMENT_LOAD_OP_LOAD)
+         return false;
+   }
+
+   for (uint32_t i = 0; i < hw_render->eot_surface_count; i++) {
+      if (hw_render->eot_surfaces[i].need_resolve)
+         return false;
+   }
+
+   return hw_render->ds_attach_idx == VK_ATTACHMENT_UNUSED ||
+          (!hw_render->depth_store && !hw_render->stencil_store);
+}
+
 static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                                          struct pvr_cmd_buffer *cmd_buffer,
                                          struct pvr_sub_cmd_gfx *sub_cmd)
@@ -1772,7 +1816,8 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
          return result;
 
       job->enable_bg_tag = render_pass_info->enable_bg_tag;
-      job->process_empty_tiles = render_pass_info->process_empty_tiles;
+      job->process_empty_tiles = render_pass_info->process_empty_tiles &&
+                                 !sub_cmd->skip_empty_tiles;
    }
 
    if (!hw_render->requires_frag_pr) {
@@ -2577,6 +2622,9 @@ VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
        * so give every render one.
        */
       if (!gfx_sub_cmd->geom_only) {
+         gfx_sub_cmd->skip_empty_tiles =
+            pvr_sub_cmd_gfx_skips_empty_tiles(cmd_buffer, gfx_sub_cmd);
+
          result = pvr_insert_invisible_obj(cmd_buffer, gfx_sub_cmd);
          if (result != VK_SUCCESS)
             return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
@@ -3898,22 +3946,28 @@ static void pvr_emit_clear_words(struct pvr_cmd_buffer *const cmd_buffer,
 }
 
 /* Full-screen object that never passes the depth test and writes no tags,
- * so it gives the TA geometry without touching any pixel.
+ * so it gives the TA geometry without touching any pixel. Tiles it's in aren't
+ * empty though, so it's clipped to the first one if those are to be skipped.
  */
 static VkResult
 pvr_insert_invisible_obj(struct pvr_cmd_buffer *const cmd_buffer,
                          struct pvr_sub_cmd_gfx *const sub_cmd)
 {
    struct pvr_device *const device = cmd_buffer->device;
-   const struct pvr_static_clear_ppp_template *const template =
-      &device->static_clear_state->ppp_templates[0];
+   struct pvr_static_clear_ppp_template template =
+      device->static_clear_state->ppp_templates[0];
    struct pvr_suballoc_bo *ppp_bo;
    VkResult result;
 
-   assert(!template->requires_pds_state);
+   assert(!template.requires_pds_state);
+
+   if (sub_cmd->skip_empty_tiles) {
+      template.config.region_clip0.right = 0;
+      template.config.region_clip1.bottom = 0;
+   }
 
    result =
-      pvr_emit_ppp_from_template(&sub_cmd->control_stream, template, &ppp_bo);
+      pvr_emit_ppp_from_template(&sub_cmd->control_stream, &template, &ppp_bo);
    if (result != VK_SUCCESS)
       return result;
 
