@@ -357,7 +357,8 @@ static void hash_device_features(struct mesa_blake3 *ctx, struct pvr_device *dev
       (device->vk.enabled_features.robustBufferAccess ? 1 : 0) |
       (device->vk.enabled_features.nullDescriptor ? 2 : 0) |
       (device->vk.enabled_features.image2DViewOf3D ? 4 : 0) |
-      (device->vk.enabled_features.imageSlicedViewOf3D ? 8 : 0);
+      (device->vk.enabled_features.imageSlicedViewOf3D ? 8 : 0) |
+      (device->vk.enabled_features.sampler2DViewOf3D ? 16 : 0);
 
    _mesa_blake3_update(ctx, &feat_bits, sizeof(feat_bits));
 }
@@ -982,6 +983,7 @@ static void check_common_data(const char *stage_name,
    CHECK_FIELD("common.robust_buffer_access", a->robust_buffer_access, b->robust_buffer_access);
    CHECK_FIELD("common.null_descriptor", a->null_descriptor, b->null_descriptor);
    CHECK_FIELD("common.image_2d_view_of_3d", a->image_2d_view_of_3d, b->image_2d_view_of_3d);
+   CHECK_FIELD("common.sampler_2d_view_of_3d", a->sampler_2d_view_of_3d, b->sampler_2d_view_of_3d);
    CHECK_FIELD("common.image_sliced_view_of_3d",
               a->image_sliced_view_of_3d,
               b->image_sliced_view_of_3d);

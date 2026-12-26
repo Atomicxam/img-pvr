@@ -566,6 +566,167 @@ bool pco_opt(pco_shader *shader)
 }
 
 /**
+ * \brief Folds saturating moves (fadd.sat x, 0) into the instruction that
+ *        produces x.
+ *
+ * \param[in,out] shader PCO shader.
+ * \return True if the pass made progress.
+ */
+bool pco_opt_fold_sat(pco_shader *shader)
+{
+   bool progress = false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      pco_instr **writes =
+         rzalloc_array_size(NULL, sizeof(*writes), func->next_ssa);
+      unsigned *uses =
+         rzalloc_array_size(writes, sizeof(*uses), func->next_ssa);
+
+      pco_foreach_instr_in_func (instr, func) {
+         pco_foreach_instr_src_ssa (psrc, instr) {
+            ++uses[psrc->val];
+         }
+      }
+
+      pco_foreach_vreg_ssa_if_in_func (pif, func) {
+         if (pco_ref_is_ssa(pif->cond))
+            ++uses[pif->cond.val];
+      }
+
+      pco_foreach_instr_in_func_safe (instr, func) {
+         pco_foreach_instr_dest_ssa (pdest, instr) {
+            writes[pdest->val] = instr;
+         }
+
+         if (instr->op != PCO_OP_FADD || !pco_instr_get_sat(instr) ||
+             instr->num_dests != 1 || !pco_ref_is_ssa(instr->dest[0]))
+            continue;
+
+         pco_ref src = instr->src[0];
+         if (!pco_ref_is_ssa(src) || pco_ref_has_mods_set(src) ||
+             pco_ref_has_mods_set(instr->src[1]) ||
+             !pco_refs_are_equal(instr->src[1], pco_zero, false))
+            continue;
+
+         pco_instr *parent = writes[src.val];
+         if (!parent || uses[src.val] != 1 ||
+             parent->parent_block != instr->parent_block)
+            continue;
+
+         if (parent->op != PCO_OP_FMUL && parent->op != PCO_OP_FADD &&
+             parent->op != PCO_OP_FMAD)
+            continue;
+
+         if (pco_instr_get_sat(parent) ||
+             pco_instr_get_exec_cnd(parent) != pco_instr_get_exec_cnd(instr) ||
+             pco_instr_get_rpt(parent) != pco_instr_get_rpt(instr) ||
+             pco_instr_get_olchk(instr) || pco_instr_get_atom(parent) ||
+             pco_instr_get_atom(instr))
+            continue;
+
+         pco_instr_set_sat(parent, true);
+         parent->dest[0] = instr->dest[0];
+         writes[instr->dest[0].val] = parent;
+         pco_instr_delete(instr);
+         progress = true;
+      }
+
+      ralloc_free(writes);
+   }
+
+   return progress;
+}
+
+/**
+ * \brief Reuses immediates that were already loaded nearby in the same block.
+ *
+ * \param[in,out] shader PCO shader.
+ * \return True if the pass made progress.
+ */
+bool pco_opt_dedup_imms(pco_shader *shader)
+{
+   /* Bounded so that immediates don't hog temps across large blocks. */
+   const unsigned max_dist = 48;
+   bool progress = false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      struct {
+         uint32_t val;
+         unsigned ssa;
+         unsigned pos;
+      } recent[4];
+      pco_ref *remap = rzalloc_array_size(NULL, sizeof(*remap), func->next_ssa);
+      BITSET_WORD *remapped =
+         rzalloc_array_size(remap,
+                            sizeof(*remapped),
+                            BITSET_WORDS(func->next_ssa));
+      bool func_progress = false;
+
+      pco_foreach_block_in_func (block, func) {
+         unsigned num_recent = 0;
+         unsigned next = 0;
+         unsigned pos = 0;
+
+         pco_foreach_instr_in_block_safe (instr, block) {
+            ++pos;
+
+            if (instr->op != PCO_OP_MOVI32 || !pco_ref_is_ssa(instr->dest[0]) ||
+                pco_instr_get_exec_cnd(instr) != PCO_EXEC_CND_E1_ZX ||
+                pco_instr_get_rpt(instr) != 1)
+               continue;
+
+            uint32_t val = pco_ref_get_imm(instr->src[0]);
+            bool found = false;
+            for (unsigned u = 0; u < num_recent; ++u) {
+               if (recent[u].val != val || pos - recent[u].pos > max_dist)
+                  continue;
+
+               pco_ref ref = instr->dest[0];
+               ref.val = recent[u].ssa;
+               remap[instr->dest[0].val] = ref;
+               BITSET_SET(remapped, instr->dest[0].val);
+               found = true;
+               break;
+            }
+
+            if (found) {
+               pco_instr_delete(instr);
+               func_progress = true;
+               continue;
+            }
+
+            recent[next].val = val;
+            recent[next].ssa = instr->dest[0].val;
+            recent[next].pos = pos;
+            next = (next + 1) % ARRAY_SIZE(recent);
+            num_recent = MIN2(num_recent + 1, ARRAY_SIZE(recent));
+         }
+      }
+
+      if (func_progress) {
+         pco_foreach_instr_in_func (instr, func) {
+            pco_foreach_instr_src_ssa (psrc, instr) {
+               if (BITSET_TEST(remapped, psrc->val))
+                  psrc->val = remap[psrc->val].val;
+            }
+         }
+
+         pco_foreach_vreg_ssa_if_in_func (pif, func) {
+            if (pco_ref_is_ssa(pif->cond) &&
+                BITSET_TEST(remapped, pif->cond.val))
+               pif->cond.val = remap[pif->cond.val].val;
+         }
+
+         progress = true;
+      }
+
+      ralloc_free(remap);
+   }
+
+   return progress;
+}
+
+/**
  * \brief Checks whether an instruction has side-effects.
  *
  * \param[in] instr Instruction to check.
