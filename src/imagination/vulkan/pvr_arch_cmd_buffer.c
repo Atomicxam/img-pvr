@@ -5235,6 +5235,7 @@ static void pvr_cmd_buffer_state_from_dynamic_inheritance(
                              &device->vk.alloc,
                              VK_SYSTEM_ALLOCATION_SCOPE_OBJECT)) {
       vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
    }
 
    dr_info->hw_render.sample_count = inheritance_info->rasterizationSamples;

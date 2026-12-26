@@ -197,6 +197,7 @@ VkResult PVR_PER_ARCH(srv_winsys_transfer_submit)(
       if (srv_wait_sync->fd >= 0) {
          in_fd = os_dupfd_cloexec(srv_wait_sync->fd);
          if (in_fd == -1) {
+            STACK_ARRAY_FINISH(transfer_cmds);
             return vk_errorf(NULL,
                              VK_ERROR_OUT_OF_HOST_MEMORY,
                              "dup called on wait sync failed, Errno: %s",

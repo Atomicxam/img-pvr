@@ -159,7 +159,10 @@ static VkResult pvr_srv_sync_wait_many(struct vk_device *device,
                                        enum vk_sync_wait_flags wait_flags,
                                        uint64_t abs_timeout_ns)
 {
-   bool wait_any = !!(wait_flags & VK_SYNC_WAIT_ANY);
+   /* Waiting for any of one is waiting for all, which sleeps in the kernel
+    * instead of polling.
+    */
+   bool wait_any = (wait_flags & VK_SYNC_WAIT_ANY) && wait_count > 1;
 
    while (true) {
       bool have_unsignaled = false;
