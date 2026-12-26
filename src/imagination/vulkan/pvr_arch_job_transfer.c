@@ -1926,6 +1926,7 @@ pvr_dma_texture_floats(const struct pvr_transfer_cmd *transfer_cmd,
          int32_t src_x, dst_x;
          int32_t src_y, dst_y;
          float offset = 0.0f;
+         bool scaled;
          float tmp;
 
          dst_x = mapping->flip_x ? -(int32_t)dst_rect.extent.width
@@ -1934,6 +1935,10 @@ pvr_dma_texture_floats(const struct pvr_transfer_cmd *transfer_cmd,
                                  : dst_rect.extent.height;
          src_x = src_rect.extent.width;
          src_y = src_rect.extent.height;
+
+         scaled = layer->layer_floats == PVR_INT_COORD_SET_FLOATS_4 &&
+                  state->custom_mapping.pass_count == 0U &&
+                  (src_x != dst_x || src_y != dst_y);
 
          nums[0U] = src_x;
          denom[0U] = dst_x;
@@ -1957,6 +1962,13 @@ pvr_dma_texture_floats(const struct pvr_transfer_cmd *transfer_cmd,
 
             tmp = ((float)(consts[i]) + (i == 1U ? offset : 0.0f)) /
                   (float)(denom[i]);
+
+            /* The position is that of the pixel's corner. That's enough to
+             * fetch 1:1, but scaled blits have to sample at the pixel's center.
+             */
+            if (scaled)
+               tmp += 0.5f * (float)(nums[i]) / (float)(denom[i]);
+
             mem_ptr[pvr_dynamic_const_reg_advance(sh_reg_layout, state)] =
                fui(tmp);
          }
