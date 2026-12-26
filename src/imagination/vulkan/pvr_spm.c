@@ -192,11 +192,15 @@ VkResult pvr_spm_scratch_buffer_get_buffer(
     *
     * A bigger buffer than needed works too. Going by the exact size made every
     * change of render size allocate and clear a new one, 4 MB for a full
-    * screen. Don't hold on to a huge one for small renders, though.
+    * screen. Don't hold on to a huge one for small renders, though, unless
+    * recorded renders still reference it: dropping it then frees nothing, and
+    * the next big render allocates yet another one. Alternating big and small
+    * renders in a command buffer used up all the memory that way.
     */
    if (store->head_ref && store->head_ref->size >= size &&
        (store->head_ref->size <= PVR_SPM_SCRATCH_BUFFER_KEEP_SIZE ||
-        store->head_ref->size / 4 <= size)) {
+        store->head_ref->size / 4 <= size ||
+        p_atomic_read(&store->head_ref->ref_count) > 1)) {
       buffer = store->head_ref;
    } else {
       VkResult result;
