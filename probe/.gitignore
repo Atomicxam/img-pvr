@@ -2,3 +2,6 @@ pvrprobe
 pvrmem
 *.aarch64
 *.o
+pvralign
+pvrcompute
+pvrkick

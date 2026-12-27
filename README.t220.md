@@ -2,19 +2,35 @@
 
 Work-in-progress fork of [JimVulkan/img-pvr](https://github.com/JimVulkan/img-pvr) (Mesa's PowerVR Vulkan driver adapted to Imagination's DDK 1.11 kernel interface).
 
-**Goal:** run the open Mesa PowerVR Vulkan driver (later Zink for GL/GLES) on the PowerVR **GE8320** of the MediaTek MT6765 in the SM-T220, under **postmarketOS** (musl, Linux, not Android), on the stock Samsung 4.19.191 kernel whose GPU driver is **DDK 1.13.5776728**. BVNC reported by the kernel: `22.87.104.18` (same silicon as upstream img-pvr's test device, which runs DDK 1.11.5425693).
+**Goal:** run the open Mesa PowerVR Vulkan driver (with Zink for GL/GLES) on the PowerVR **GE8320** of the MediaTek MT6765 in the SM-T220, under **postmarketOS** (musl, Linux, not Android), on the stock Samsung 4.19.191 kernel whose GPU driver is **DDK 1.13.5776728**. BVNC reported by the kernel: `22.87.104.18` (same silicon as upstream img-pvr's test device, which runs DDK 1.11.5425693).
 
-## Status — connection and memory work on the tablet; jobs do not run yet
+## Status: it draws a real desktop, still experimental
 
-- [x] DDK 1.13 bridge described as the wire sees it and **proved** against the kernel sources: `tools/gen_bridge113.py` → `pvr_srv_bridge_ddk113.h` (121 command ids, 222 payloads), checked field by field by `probe/abi_check_ddk113.c` (1925 `_Static_assert`s). `make DDK=<tree> abi-check`.
-- [x] `PVRSRV_MEMALLOCFLAGS_T` for 1.13 (`pvr_srv_memflags_ddk113.h`), likewise asserted.
-- [x] `probe/pvrprobe`: enumerate render nodes, check the DRM driver name, one SRVCORE/CONNECT. Built static for aarch64/musl. **Run on the tablet (2026-12-23, postmarketOS, 4.19.191): `PVRSRV_OK`, BVNC `22.87.104.18`.**
-- [x] `probe/pvrmem`: thirteen-step MM walk (heaps → context → heap → PMR → reserve → GPU map → CPU mmap → teardown), `--step`/`--stop-after`. **Run on the tablet: 10 heaps enumerated, all 13 steps pass on General, PDS, USC and General NON-4K, 40 repetitions, clean dmesg.** This proves mapping and CPU read-back only; the GPU has not touched that memory yet.
-- [x] winsys: connection, memory and sync selected between DDK 1.11 and 1.13 (`-DPVR_SRV_DDK_VERSION=`, default 113).
-- [ ] jobs (RGXTQ/RGXCMP/RGXTA3D). **Deliberately fail closed under 1.13** — see below. Nothing that submits work will run.
-- [ ] Linux WSI without gralloc (CPU copy to X11/Wayland), Zink.
+Running on one SM-T220 (postmarketOS, 4.19.191) as the daily desktop driver: GNOME Mobile, Phosh and GTK 4 apps.
 
-## Why the job bridges refuse to run under 1.13
+- [x] Vulkan 1.3: compute, transfers, draws, dynamic rendering, persistent pipeline cache.
+- [x] Wayland presentation, dma-buf import.
+- [x] OpenGL 3.2 / GLES 3.1 through Zink. On the same scene Zink costs about 4-8 % over native Vulkan (800x600 window).
+- [x] DDK 1.13 bridge proved against the kernel sources: `tools/gen_bridge113.py` writes `pvr_srv_bridge_ddk113.h`, checked by `probe/abi_check_ddk113.c`.
+- [ ] Geometry and tessellation shaders.
+
+Measured on the tablet, glmark2-es2 in an 800x600 window: score 206-207 before the last two changes, 243 after them.
+The benchmark scenes and 400 random partial redraws gave the same image as the previous build.
+
+### Known problems
+
+- **GPU lockups.** In one evening of normal GNOME use with the current head, the kernel's hardware recovery counter went up by 29. The desktop survived. The cause is not known. `7f520dd` (skip tiles nothing is drawn to) is a suspect, not a confirmed culprit; `24531e9` is the last commit before it.
+- **Set `PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1` and `PVR_T220_ENABLE_RENDER=1`**, otherwise the driver does not submit work.
+- glibc programs (Flatpak) cannot load a musl build of this driver.
+
+### Bugs found on the way that may matter elsewhere
+
+- `textureSize()` on strided images read the wrong `baselevel` (`cab043b`).
+- Two threads waiting on one fence: the first closed the descriptor, and the second reported `VK_ERROR_DEVICE_LOST` (`fff460b`).
+- Depth load/store went past the end of attachments up to 16 pixels wide or high, which locked up the GPU (`8340c9d`).
+- The full-screen invisible object that keeps the firmware alive also kept every tile busy, so partial redraws cost a full screen (`7f520dd`).
+
+## Why the 1.13 jobs needed their own port
 
 The RGX groups are not a renumbering, they are a different table, and the
 functions the 1.11 code calls land on *other* functions:
@@ -34,8 +50,8 @@ functions the 1.11 code calls land on *other* functions:
 1.13 at all (HWRTData became HWRTDataSet). And every surviving job payload
 changed size: CreateTransferContext 28→32, SubmitTransfer2 148→116,
 CreateComputeContext 48→56, KickCDM2 104→92, CreateRenderContext 60→68,
-KickTA3D2 312→272, CreateFreeList 52→60. The firmware-interface structs those
-payloads carry (`pvr_rogue_fwif_ddk111.h`) have not been compared yet.
+KickTA3D2 312→272, CreateFreeList 52→60. The firmware
+structs for 1.13 are in `pvr_rogue_fwif_ddk113.h`.
 
 ## Building and checking
 
@@ -59,9 +75,7 @@ generated header — trust the asserts, not the table).
 
 ## Reviews welcome
 
-The open question is the job path: the RGX payloads and the firmware interface
-they carry, against `generated/rogue/rgx*_bridge/` and `include/rogue/rgx_fwif*`
-of DDK 1.13. Issues and PRs from humans or AI-assisted reviewers are welcome
+The open question is the GPU lockups described above. Issues and PRs from humans or AI-assisted reviewers are welcome
 **in this fork**.
 
 ## Notes on provenance and upstream
