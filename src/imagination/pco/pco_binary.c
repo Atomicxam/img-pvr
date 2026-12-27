@@ -15,10 +15,13 @@
 #include "pco_isa.h"
 #include "pco_map.h"
 #include "util/u_dynarray.h"
+#include "util/ralloc.h"
+#include "util/list.h"
 
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 /**
  * \brief Encodes instruction group alignment.
@@ -157,4 +160,51 @@ const void *pco_shader_binary_data(pco_shader *shader)
    if (!shader)
       return NULL;
    return shader->binary.data;
+}
+
+/**
+ * \brief Reconstructs a minimal PCO shader from cached binary + data.
+ *
+ * \param[in] ctx PCO compiler context.
+ * \param[in] stage Shader stage.
+ * \param[in] data Compiler data to copy in (by value).
+ * \param[in] binary_data Shader binary to copy in.
+ * \param[in] binary_size Size in bytes of binary_data.
+ * \param[in] mem_ctx Ralloc memory allocation context that will own the
+ *            returned shader.
+ * \return The PCO shader, or NULL on failure.
+ */
+pco_shader *pco_shader_import(pco_ctx *ctx,
+                              mesa_shader_stage stage,
+                              const pco_data *data,
+                              const void *binary_data,
+                              unsigned binary_size,
+                              void *mem_ctx)
+{
+   pco_shader *shader = rzalloc_size(mem_ctx, sizeof(*shader));
+   if (!shader)
+      return NULL;
+
+   shader->ctx = ctx;
+   shader->nir = NULL;
+   shader->stage = stage;
+   shader->name = "t220-cache-import";
+   shader->is_internal = false;
+   shader->is_grouped = true;
+   shader->is_legalized = true;
+   list_inithead(&shader->funcs);
+
+   shader->data = *data;
+
+   util_dynarray_init(&shader->binary, shader);
+   if (binary_size) {
+      if (!util_dynarray_resize(&shader->binary, uint8_t, binary_size)) {
+         ralloc_free(shader);
+         return NULL;
+      }
+
+      memcpy(shader->binary.data, binary_data, binary_size);
+   }
+
+   return shader;
 }

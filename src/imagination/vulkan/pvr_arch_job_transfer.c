@@ -1926,6 +1926,7 @@ pvr_dma_texture_floats(const struct pvr_transfer_cmd *transfer_cmd,
          int32_t src_x, dst_x;
          int32_t src_y, dst_y;
          float offset = 0.0f;
+         bool scaled;
          float tmp;
 
          dst_x = mapping->flip_x ? -(int32_t)dst_rect.extent.width
@@ -1934,6 +1935,10 @@ pvr_dma_texture_floats(const struct pvr_transfer_cmd *transfer_cmd,
                                  : dst_rect.extent.height;
          src_x = src_rect.extent.width;
          src_y = src_rect.extent.height;
+
+         scaled = layer->layer_floats == PVR_INT_COORD_SET_FLOATS_4 &&
+                  state->custom_mapping.pass_count == 0U &&
+                  (src_x != dst_x || src_y != dst_y);
 
          nums[0U] = src_x;
          denom[0U] = dst_x;
@@ -1957,6 +1962,13 @@ pvr_dma_texture_floats(const struct pvr_transfer_cmd *transfer_cmd,
 
             tmp = ((float)(consts[i]) + (i == 1U ? offset : 0.0f)) /
                   (float)(denom[i]);
+
+            /* The position is that of the pixel's corner. That's enough to
+             * fetch 1:1, but scaled blits have to sample at the pixel's center.
+             */
+            if (scaled)
+               tmp += 0.5f * (float)(nums[i]) / (float)(denom[i]);
+
             mem_ptr[pvr_dynamic_const_reg_advance(sh_reg_layout, state)] =
                fui(tmp);
          }
@@ -5956,13 +5968,13 @@ static VkResult pvr_submit_transfer(struct pvr_transfer_ctx *ctx,
 }
 
 static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
+                                   struct pvr_transfer_submit *submit,
                                    struct pvr_transfer_cmd *transfer_cmd,
                                    struct vk_sync *wait,
                                    struct vk_sync *signal_sync)
 {
    struct pvr_transfer_prep_data *prep_data = NULL;
    struct pvr_transfer_prep_data *prev_prep_data;
-   struct pvr_transfer_submit submit = { 0U };
    bool finished = false;
    uint32_t pass = 0U;
    VkResult result;
@@ -5987,9 +5999,11 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
     * S/U   : update / server sync update point
     */
 
+   submit->prep_count = 0U;
+
    while (!finished) {
       prev_prep_data = prep_data;
-      prep_data = &submit.prep_array[submit.prep_count++];
+      prep_data = &submit->prep_array[submit->prep_count++];
 
       /* Clear down the memory before we write to this prep. */
       memset(prep_data, 0U, sizeof(*prep_data));
@@ -6015,17 +6029,17 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
          return result;
 
       /* Submit if we have finished the blit or if we are out of prepares. */
-      if (finished || submit.prep_count == ARRAY_SIZE(submit.prep_array)) {
+      if (finished || submit->prep_count == ARRAY_SIZE(submit->prep_array)) {
          result = pvr_submit_transfer(ctx,
-                                      &submit,
+                                      submit,
                                       wait,
                                       finished ? signal_sync : NULL);
          if (result != VK_SUCCESS)
             return result;
 
          /* Check if we need to reset prep_count. */
-         if (submit.prep_count == ARRAY_SIZE(submit.prep_array))
-            submit.prep_count = 0U;
+         if (submit->prep_count == ARRAY_SIZE(submit->prep_array))
+            submit->prep_count = 0U;
       }
 
       pass++;
@@ -6039,6 +6053,17 @@ VkResult pvr_arch_transfer_job_submit(struct pvr_transfer_ctx *ctx,
                                       struct vk_sync *wait_sync,
                                       struct vk_sync *signal_sync)
 {
+   /* 131 KiB: too big for the stack of a submit thread, musl gives them 128 KiB. */
+   struct pvr_transfer_submit *submit =
+      vk_zalloc(&ctx->device->vk.alloc,
+                sizeof(*submit),
+                8,
+                VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+   VkResult result = VK_SUCCESS;
+
+   if (!submit)
+      return vk_error(ctx->device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
    list_for_each_entry_safe (struct pvr_transfer_cmd,
                              transfer_cmd,
                              sub_cmd->transfer_cmds,
@@ -6049,7 +6074,6 @@ VkResult pvr_arch_transfer_job_submit(struct pvr_transfer_ctx *ctx,
        */
       struct vk_sync *first_cmd_wait_sync = NULL;
       struct vk_sync *last_cmd_signal_sync = NULL;
-      VkResult result;
 
       if (list_first_entry(sub_cmd->transfer_cmds,
                            struct pvr_transfer_cmd,
@@ -6064,12 +6088,15 @@ VkResult pvr_arch_transfer_job_submit(struct pvr_transfer_ctx *ctx,
       }
 
       result = pvr_queue_transfer(ctx,
+                                  submit,
                                   transfer_cmd,
                                   first_cmd_wait_sync,
                                   last_cmd_signal_sync);
       if (result != VK_SUCCESS)
-         return result;
+         break;
    }
 
-   return VK_SUCCESS;
+   vk_free(&ctx->device->vk.alloc, submit);
+
+   return result;
 }

@@ -105,6 +105,12 @@ typedef struct _pco_fs_data {
 
    uint16_t rasterization_samples;
 
+   /** Whether it is known at compile time that there is a single sample, that it
+    * is enabled in the sample mask, and that alpha to coverage and alpha to one
+    * are off. None of them needs to be emulated in the shader then.
+    */
+   bool trivial_ms;
+
    pco_range tile_buffers;
 
    pco_range sample_locations;
@@ -117,6 +123,7 @@ typedef struct _pco_fs_data {
       bool pntc; /** Whether the shader uses point coord. */
       bool phase_change; /** Whether the shader does a phase change. */
       bool fbfetch; /** Whether the shader fetches from the framebuffer. */
+      bool keeps_dst; /** Whether an attachment is left unwritten. */
       bool depth_feedback;
       bool discard;
       bool sample_shading;
@@ -231,6 +238,7 @@ typedef struct _pco_common_data {
    bool robust_buffer_access;
    bool null_descriptor;
    bool image_2d_view_of_3d;
+   bool sampler_2d_view_of_3d;
    bool image_sliced_view_of_3d;
    bool multiview;
 } pco_common_data;

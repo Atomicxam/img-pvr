@@ -29,6 +29,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+#include "pvr_probe_caps_ddk113.h"
 #include "pvr_srv_bridge_ddk113.h"
 #include "pvr_srv_error_ddk113.h"
 
@@ -114,15 +115,9 @@ _Static_assert(offsetof(struct pvr_drm_srvkm_cmd, in_data_size) == 24, "cmd.in_d
  */
 #define PVR_SRV_RGX_BUILD_OPTIONS_KM 0x00000010U
 
-/* srvcore.c capability flag bits reported back by CONNECT (services_km.h). */
-#define PVR_SRV_CACHE_COHERENT_DEVICE_FLAG 0x1U
-#define PVR_SRV_CACHE_COHERENT_CPU_FLAG 0x2U
-#define PVR_SRV_CACHE_COHERENT_EMULATE_FLAG 0x4U
-#define PVR_SRV_NONMAPPABLE_MEMORY_PRESENT_FLAG 0x8U
-#define PVR_SRV_FBCDC_V3_1_USED 0x10U
-#define PVR_SRV_DEVMEM_SVM_ALLOC_UNSUPPORTED 0x20U
-#define PVR_SRV_DEVMEM_SVM_ALLOC_SUPPORTED 0x40U
-#define PVR_SRV_DEVMEM_SVM_ALLOC_CANFAIL 0x80U
+/* Capability flags CONNECT reports back.  Values and names come from
+ * services/shared/include/device_connection.h and are asserted against it in
+ * probe/abi_check_caps113.c -- FASE 2 had five of these wrong. */
 
 /* Expected sizes, written out so a regenerated header cannot silently move. */
 _Static_assert(sizeof(struct ddk113_in_connect) == 16, "IN_CONNECT");
@@ -323,6 +318,156 @@ static inline int pvr_list_render_nodes(char paths[][PVR_NODE_PATH_MAX], int max
       memcpy(paths[j], tmp, sizeof(tmp));
    }
    return n;
+}
+
+
+/* ----------------------------------------------------- open / connect -----
+ *
+ * Shared by pvralign and pvrcompute.  pvrmem.c predates these and keeps its
+ * own equivalent; it has been run end to end on the device, so it is left
+ * alone deliberately.
+ */
+
+/* Pick the PVR render node: the one given with --node, else the first node
+ * whose DRM name is "pvr".  Never sends a Services command to a node it has
+ * not identified. */
+static inline int pvr_find_pvr_node(const struct pvr_probe_opts *o,
+                                    char path[PVR_NODE_PATH_MAX])
+{
+   char nodes[16][PVR_NODE_PATH_MAX];
+
+   if (o->node) {
+      if (strlen(o->node) >= PVR_NODE_PATH_MAX)
+         return -1;
+      memcpy(path, o->node, strlen(o->node) + 1);
+      return 0;
+   }
+
+   int n = pvr_list_render_nodes(nodes, 16);
+   if (n <= 0)
+      return -1;
+
+   for (int i = 0; i < n; i++) {
+      int fd = open(nodes[i], O_RDWR | O_CLOEXEC);
+      if (fd < 0)
+         continue;
+      struct pvr_node_info info;
+      bool match = pvr_drm_get_version(fd, &info) == 0 && pvr_node_is_pvr(&info);
+      close(fd);
+      if (match) {
+         memcpy(path, nodes[i], PVR_NODE_PATH_MAX);
+         return 0;
+      }
+   }
+   return -1;
+}
+
+/* Open the PVR node and verify the driver name and version before any
+ * Services command goes out.  Returns the fd, or -1. */
+static inline int pvr_open_pvr_node(const struct pvr_probe_opts *o,
+                                    char *path_out, size_t path_out_size)
+{
+   char path[PVR_NODE_PATH_MAX];
+
+   if (pvr_find_pvr_node(o, path) != 0) {
+      fprintf(stderr, "no PVR render node found (looked for DRM name \"%s\")\n",
+              PVR_DRM_DRIVER_NAME);
+      return -1;
+   }
+
+   int fd = open(path, O_RDWR | O_CLOEXEC);
+   if (fd < 0) {
+      fprintf(stderr, "open %s: %s\n", path, strerror(errno));
+      return -1;
+   }
+
+   struct pvr_node_info info;
+   if (pvr_drm_get_version(fd, &info) != 0) {
+      fprintf(stderr, "%s: DRM_IOCTL_VERSION: %s\n", path, strerror(errno));
+      close(fd);
+      return -1;
+   }
+
+   printf("  node               %s\n", path);
+   printf("  driver             \"%s\" %d.%d.%d\n", info.name, info.major,
+          info.minor, info.patchlevel);
+
+   if (!pvr_node_is_pvr(&info)) {
+      fprintf(stderr,
+              "%s: driver is \"%s\", not \"%s\"; refusing to send a Services "
+              "command (ioctl 0x%x means something else entirely on another "
+              "DRM driver)\n",
+              path, info.name, PVR_DRM_DRIVER_NAME,
+              (unsigned)PVR_DRM_IOCTL_SRVKM_CMD);
+      close(fd);
+      return -1;
+   }
+
+   if (!pvr_node_is_ddk113(&info)) {
+      if (!o->force) {
+         fprintf(stderr,
+                 "%s: DRM version %d.%d.%d is not %u.%u.%u; use --force to go "
+                 "on anyway\n",
+                 path, info.major, info.minor, info.patchlevel,
+                 DDK113_VERSION_MAJ, DDK113_VERSION_MIN, DDK113_VERSION_BUILD);
+         close(fd);
+         return -1;
+      }
+      fprintf(stderr, "%s: --force: continuing on DRM version %d.%d.%d\n", path,
+              info.major, info.minor, info.patchlevel);
+   }
+
+   if (path_out && path_out_size)
+      snprintf(path_out, path_out_size, "%s", path);
+   return fd;
+}
+
+/* One SRVCORE/CONNECT.  Prints the BVNC and the capability flags.  Returns 0
+ * only if the ioctl went through and eError was PVRSRV_OK. */
+static inline int pvr_connect(int fd, const struct pvr_probe_opts *o)
+{
+   struct ddk113_in_connect in = {
+      .ui32Flags = PVR_SRV_FLAGS_CLIENT_64BIT_COMPAT
+                   | (o->hwperf_stream ? 0u : PVR_SRV_NO_HWPERF_CLIENT_STREAM),
+      .ui32ClientBuildOptions = PVR_SRV_RGX_BUILD_OPTIONS_KM,
+      .ui32ClientDDKVersion = DDK113_VERSION_PACKED,
+      .ui32ClientDDKBuild = DDK113_VERSION_BUILD,
+   };
+   struct ddk113_out_connect out = { 0 };
+
+   if (pvr_bridge_call(fd, o, "SRVCORE/CONNECT", DDK113_BRIDGE_GROUP_SRVCORE,
+                       DDK113_BRIDGE_SRVCORE_CONNECT, &in, sizeof(in), &out,
+                       sizeof(out)) != 0)
+      return -1;
+
+   if (o->dry_run)
+      return 0;
+
+   printf("    eError           %u (%s)\n", out.eError,
+          pvr_srv_error_name(out.eError));
+   if (out.eError != 0)
+      return -1;
+
+   unsigned bvnc[4];
+   pvr_bvnc_unpack(out.ui64PackedBvnc, bvnc);
+   printf("    kernel arch      %u-bit\n", out.ui8KernelArch ? 64u : 32u);
+   printf("    BVNC             %u.%u.%u.%u%s\n", bvnc[0], bvnc[1], bvnc[2],
+          bvnc[3],
+          out.ui64PackedBvnc == PVR_BVNC_EXPECTED ? " (GE8320, as expected)"
+                                                  : " (UNEXPECTED)");
+   printf("    capability flags 0x%08" PRIx32 "\n", out.ui32CapabilityFlags);
+   return 0;
+}
+
+static inline void pvr_disconnect(int fd, const struct pvr_probe_opts *o)
+{
+   struct ddk113_in_disconnect in = { .ui32EmptyStructPlaceholder = 0 };
+   struct ddk113_out_disconnect out = { 0 };
+
+   (void)pvr_bridge_call(fd, o, "SRVCORE/DISCONNECT",
+                         DDK113_BRIDGE_GROUP_SRVCORE,
+                         DDK113_BRIDGE_SRVCORE_DISCONNECT, &in, sizeof(in),
+                         &out, sizeof(out));
 }
 
 #endif /* PVR_PROBE_COMMON_H */

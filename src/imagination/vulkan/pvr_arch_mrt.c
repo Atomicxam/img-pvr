@@ -646,7 +646,11 @@ pvr_arch_load_op_shader_generate(struct pvr_device *device,
    const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
    const uint32_t cache_line_size = pvr_get_slc_cache_line_size(dev_info);
 
-   pco_shader *loadop = pvr_uscgen_loadop(device->pdevice->pco_ctx, load_op);
+   /* Owned by the cache. */
+   pco_shader *loadop =
+      pvr_usc_cache_get_loadop(device->pdevice->usc_cache, load_op);
+   if (!loadop)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    VkResult result = pvr_gpu_upload_usc(device,
                                         pco_shader_binary_data(loadop),
@@ -654,10 +658,8 @@ pvr_arch_load_op_shader_generate(struct pvr_device *device,
                                         cache_line_size,
                                         &load_op->usc_frag_prog_bo);
 
-   if (result != VK_SUCCESS) {
-      ralloc_free(loadop);
+   if (result != VK_SUCCESS)
       return result;
-   }
 
    const bool msaa = load_op->clears_loads_state.unresolved_msaa_mask &
                      load_op->clears_loads_state.rt_load_mask;
@@ -671,7 +673,6 @@ pvr_arch_load_op_shader_generate(struct pvr_device *device,
                                                  msaa);
 
    load_op->temps_count = pco_shader_data(loadop)->common.temps;
-   ralloc_free(loadop);
 
    if (result != VK_SUCCESS)
       goto err_free_usc_frag_prog_bo;

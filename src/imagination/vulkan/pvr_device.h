@@ -43,7 +43,11 @@ struct pvr_queue;
 struct pvr_render_target;
 struct pvr_rt_cache_entry;
 
-#define PVR_RT_CACHE_SIZE 8U
+/* Render targets nobody uses that the device keeps for later renders. */
+#define PVR_RT_CACHE_MAX_IDLE 32U
+
+/* Control stream BOs (PVR_CMD_BUFFER_CSB_BO_SIZE) that the device keeps. */
+#define PVR_CSB_BO_CACHE_MAX 128U
 
 struct pvr_compute_query_shader {
    struct pvr_suballoc_bo *usc_bo;
@@ -150,6 +154,9 @@ struct pvr_device {
    struct {
       struct pvr_bo *zero_bo;
       struct pvr_bo *null_bo;
+
+      /* 1x1 image that reads as zero, written in place of null textures. */
+      struct pvr_image_descriptor image;
    } null_state;
 
    struct pvr_border_color_table *border_color_table;
@@ -173,12 +180,21 @@ struct pvr_device {
    simple_mtx_t rs_mtx;
    struct list_head render_states;
 
-   /* XCLIPSE: render targets for dynamic rendering, kept for the device's lifetime and reused by
-    * every render of the same size, the way a framebuffer keeps its own. Without them each
-    * vkCmdBeginRendering built a fresh RT dataset (kernel free list, HWRT data and their BOs).
+   /* XCLIPSE: render targets for dynamic rendering, reused by every render of the same size, the
+    * way a framebuffer keeps its own. Without them each vkCmdBeginRendering built a fresh RT
+    * dataset (kernel free list, HWRT data and their BOs). Entries are referenced by the
+    * sub-commands that use them; up to PVR_RT_CACHE_MAX_IDLE unreferenced ones are kept.
     */
    simple_mtx_t rt_cache_mtx;
-   struct pvr_rt_cache_entry *rt_cache[PVR_RT_CACHE_SIZE];
+   struct list_head rt_cache;
+   uint32_t rt_cache_idle;
+
+   /* XCLIPSE: control stream BOs of command buffers that were reset. Every sub-command needs one
+    * and creating, mapping and freeing it takes about ten kernel calls.
+    */
+   simple_mtx_t csb_bo_mtx;
+   struct list_head csb_bos;
+   uint32_t csb_bo_count;
 
    /* Data Source for GPU tracing */
    struct pvr_ds_device ds;
@@ -248,6 +264,15 @@ void pvr_rstate_entry_remove(struct pvr_device *device,
 
 void pvr_render_targets_fini(struct pvr_render_target *render_targets,
                              uint32_t render_targets_count);
+
+struct pvr_rt_cache_entry *pvr_rt_cache_get(struct pvr_device *device,
+                                            uint32_t width,
+                                            uint32_t height,
+                                            uint32_t layers,
+                                            uint32_t sample_count);
+void pvr_rt_cache_put(struct pvr_device *device,
+                      struct pvr_rt_cache_entry *entry);
+bool pvr_rt_cache_trim(struct pvr_device *device, uint32_t max_idle);
 
 #ifdef PVR_PER_ARCH
 

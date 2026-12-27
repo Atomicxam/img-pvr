@@ -340,6 +340,25 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
    return flags;
 }
 
+/* Images with a DRM format modifier are always plain 2D here, where strided
+ * textures can be filtered. Report that with the core bit too: compositors do
+ * not know the IMG one and would not import any dma-buf.
+ */
+static VkFormatFeatureFlags2
+pvr_get_modifier_format_features2(struct pvr_physical_device *pdevice,
+                                  VkFormat vk_format)
+{
+   VkFormatFeatureFlags2 flags =
+      pvr_get_image_format_features2(pdevice,
+                                     vk_format,
+                                     VK_IMAGE_TILING_LINEAR);
+
+   if (flags & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_2D_BIT_IMG)
+      flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+
+   return flags;
+}
+
 const uint8_t *pvr_get_format_swizzle(VkFormat vk_format)
 {
    const struct util_format_description *vf = vk_format_description(vk_format);
@@ -471,7 +490,7 @@ static void pvr_get_drm_format_modifier_properties_list(
     */
    VkDrmFormatModifierPropertiesListEXT *p = (void *)ext;
    const VkFormatFeatureFlags2 linear_features =
-      pvr_get_image_format_features2(pdevice, vk_format, VK_IMAGE_TILING_LINEAR);
+      pvr_get_modifier_format_features2(pdevice, vk_format);
 
    /* We support LINEAR only yet */
    if (!linear_features) {

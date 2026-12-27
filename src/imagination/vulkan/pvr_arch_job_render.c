@@ -979,12 +979,10 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
          uint32_t alignment_x;
          uint32_t alignment_y;
 
-         if (job->ds.has_alignment_transfers) {
-            rogue_get_zls_tile_size_xy(dev_info, &alignment_x, &alignment_y);
-         } else {
-            alignment_x = ROGUE_IPF_TILE_SIZE_PIXELS;
-            alignment_y = ROGUE_IPF_TILE_SIZE_PIXELS;
-         }
+         /* Rounding up to more than what's allocated for the attachment would
+          * have the hardware load and store past its end.
+          */
+         rogue_get_zls_tile_size_xy(dev_info, &alignment_x, &alignment_y);
 
          rogue_get_isp_num_tiles_xy(
             dev_info,
@@ -1121,7 +1119,19 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
        *  - zload_format is set to a sensible default above, and
        *  - job->depth_clear_value is set to a sensible default in that case.
        */
-      switch (zload_format) {
+      /* GE8320 (parameter format version 1) takes the background depth as a
+       * float whatever the ZLS format: with the integer value D16 and D24
+       * attachments start at ~0.0 and LESS/LEQUAL reject everything.
+       */
+      const enum ROGUE_CR_ZLS_FORMAT_TYPE bgobj_format =
+         PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) &&
+               PVR_GET_FEATURE_VALUE(dev_info,
+                                     simple_parameter_format_version,
+                                     0U) == 1U
+            ? ROGUE_CR_ZLS_FORMAT_TYPE_F32Z
+            : zload_format;
+
+      switch (bgobj_format) {
       case ROGUE_CR_ZLS_FORMAT_TYPE_F32Z:
       case ROGUE_CR_ZLS_FORMAT_TYPE_F64Z:
          value.value = fui(depth_clear);

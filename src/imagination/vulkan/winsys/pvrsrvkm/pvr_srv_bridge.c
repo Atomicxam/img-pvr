@@ -48,6 +48,11 @@
 #include <xf86drm.h>
 
 #include "fw-api/pvr_rogue_fwif_ddk111.h"
+/* Unconditional on purpose.  Guarding this with PVR_SRV_DDK_VERSION == 113
+ * silently skipped it in the real meson build, where the macro is not defined
+ * on the command line and only gets its default from pvr_srv_bridge_sel.h
+ * further down.  The header is standalone (stddef/stdint only). */
+#include "fw-api/pvr_rogue_fwif_ddk113.h"
 #include "fw-api/pvr_rogue_fwif_shared.h"
 #include "pvr_device_info.h"
 #include "pvr_macros.h"
@@ -59,6 +64,7 @@
 #include "util/log.h"
 #include "util/macros.h"
 #include "vk_log.h"
+#include "pvr_env.h"
 
 #define vk_bridge_err(vk_err, bridge_func, bridge_ret)  \
    vk_errorf(NULL,                                      \
@@ -142,7 +148,7 @@ static int pvr_srv_bridge_call(int fd,
       .out_data_size = output_buffer_size,
    };
 
-   if (getenv("PVR_SRV_TRACE_BRIDGES"))
+   if (pvr_env_once("PVR_SRV_TRACE_BRIDGES"))
       fprintf(stderr,
               "pvr-srv-bridge: group=%u function=%u in=%u out=%u\n",
               bridge_id,
@@ -599,6 +605,10 @@ VkResult pvr_srv_alloc_pmr(int fd,
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
+   if (pvr_env_once("PVR_SRV_TRACE_ALLOC_SIZES"))
+      fprintf(stderr, "pvr-srv-alloc-pmr: size=%lu block_size=%lu phy_blocks=%u virt_blocks=%u flags=0x%lx\n",
+              (unsigned long)size, (unsigned long)block_size, phy_blocks, virt_blocks, (unsigned long)flags);
+
    int result = CALL(fd,
                      PVR_SRV_BRIDGE_MM,
                      PVR_SRV_FN_MM_PHYSMEMNEWRAMBACKEDLOCKEDPMR,
@@ -745,6 +755,9 @@ VkResult pvr_srv_physmem_import_dmabuf(int fd,
                      &in,
                      &out);
    if (result || out.eError != PVR_SRV_OK) {
+      if (pvr_env_once("PVR_SRV_TRACE_BRIDGES"))
+         fprintf(stderr, "pvr-srv-bridge: dma-buf import: rc %d errno %d eError %u\n",
+                 result, errno, out.eError);
       return vk_bridge_err(VK_ERROR_INVALID_EXTERNAL_HANDLE,
                            "PVR_SRV_BRIDGE_DMABUF_PHYSMEMIMPORTDMABUF",
                            out);
@@ -782,6 +795,18 @@ VkResult pvr_srv_physmem_export_dmabuf(int fd, void *pmr, int *const fd_out)
 
 /* 1.11 has no transfer context flags or robustness address, and does not hand back the
  * client and USC PMRs. */
+/* 1.13's CreateTransferContext has no robustness-address field (checked
+ * against pvr_srv_bridge_ddk113.h, generated from the kernel's
+ * rgxtq_bridge.h): the payload is priority, framework cmd, priv data, the
+ * packed CCB size and context flags, full stop.  robustness_address is
+ * accepted by this function (Mesa always passes one) and silently dropped
+ * for 1.13, same as 1.11 already drops it today -- it was never wired on
+ * either side of this fork. [SUPUESTO] no evidence either way that 1.13's
+ * transfer queue actually supports a robustness address at all; if it did,
+ * it would need a different field that this struct does not have.
+ *
+ * Unlike 1.11, 1.13's out payload does hand back hCLIPMRMem/hUSCPMRMem, so
+ * cli_pmr_out/usc_pmr_out are real here instead of always NULL. */
 VkResult pvr_srv_rgx_create_transfer_context(int fd,
                                              uint32_t priority,
                                              uint32_t reset_framework_cmd_size,
@@ -794,10 +819,42 @@ VkResult pvr_srv_rgx_create_transfer_context(int fd,
                                              void **const usc_pmr_out,
                                              void **const transfer_context_out)
 {
-#if PVR_SRV_DDK_VERSION != 111
-   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
-   return PVR_SRV_UNPORTED("RGXTQ CreateTransferContext");
-#endif
+#if PVR_SRV_DDK_VERSION == 113
+   (void)robustness_address;
+
+   struct ddk113_in_rgxcreatetransfercontext in = {
+      .ui32Priority = priority,
+      .ui32FrameworkCmdize = RF_CMD_SIZE(reset_framework_cmd_size),
+      .psFrameworkCmd = RF_CMD(reset_framework_cmd_size, reset_framework_cmd),
+      .hPrivData = h64(priv_data),
+      .ui32PackedCCBSizeU8888 = ddk111_ccb_sizes(packed_ccb_size_u8888, 2),
+      .ui32ContextFlags = context_flags,
+   };
+   struct ddk113_out_rgxcreatetransfercontext out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_RGXTQ,
+                     PVR_SRV_FN_RGXTQ_CREATETRANSFERCONTEXT,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
+      return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
+                           "PVR_SRV_BRIDGE_RGXTQ_RGXCREATETRANSFERCONTEXT",
+                           out);
+   }
+
+   if (cli_pmr_out)
+      *cli_pmr_out = h_ptr(out.hCLIPMRMem);
+
+   if (usc_pmr_out)
+      *usc_pmr_out = h_ptr(out.hUSCPMRMem);
+
+   *transfer_context_out = h_ptr(out.hTransferContext);
+
+   return VK_SUCCESS;
+#else
    struct ddk111_in_rgxcreatetransfercontext in = {
       .ui32Priority = priority,
       .ui32FrameworkCmdize = RF_CMD_SIZE(reset_framework_cmd_size),
@@ -829,15 +886,31 @@ VkResult pvr_srv_rgx_create_transfer_context(int fd,
    *transfer_context_out = h_ptr(out.hTransferContext);
 
    return VK_SUCCESS;
+#endif
 }
 
 void pvr_srv_rgx_destroy_transfer_context(int fd, void *transfer_context)
 {
-#if PVR_SRV_DDK_VERSION != 111
-   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
-   PVR_SRV_UNPORTED("RGXTQ DestroyTransferContext");
+#if PVR_SRV_DDK_VERSION == 113
+   struct ddk113_in_rgxdestroytransfercontext in = {
+      .hTransferContext = h64(transfer_context),
+   };
+   struct ddk113_out_rgxdestroytransfercontext out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result = CALL_DESTROY(fd,
+                     PVR_SRV_BRIDGE_RGXTQ,
+                     PVR_SRV_FN_RGXTQ_DESTROYTRANSFERCONTEXT,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
+      vk_bridge_err(VK_ERROR_UNKNOWN,
+                    "PVR_SRV_BRIDGE_RGXTQ_RGXDESTROYTRANSFERCONTEXT",
+                    out);
+   }
    return;
-#endif
+#else
    struct ddk111_in_rgxdestroytransfercontext in = {
       .hTransferContext = h64(transfer_context),
    };
@@ -855,9 +928,65 @@ void pvr_srv_rgx_destroy_transfer_context(int fd, void *transfer_context)
                     "PVR_SRV_BRIDGE_RGXTQ_RGXDESTROYTRANSFERCONTEXT",
                     out);
    }
+#endif
 }
 
 /* 1.11 takes client fences per prepare too (none here) and a cache-op sequence number. */
+/* PVR_T220_DUMP_CMD=1: non-zero words as byte_offset:value, the same format the
+ * vendor captures are printed in, so the two can be compared directly. */
+static void ddk113_dump_cmd(const char *label, const void *cmd, size_t size)
+{
+   const uint32_t *w = cmd;
+
+   fprintf(stderr, "%s", label);
+   for (size_t i = 0; i < size / 4; i++) {
+      if (w[i])
+         fprintf(stderr, " %zu:%x", i * 4, w[i]);
+   }
+   fprintf(stderr, "\n");
+}
+
+#if PVR_SRV_DDK_VERSION == 113
+/* 1.11 to 1.13, see struct ddk113_fwif_cmd_transfer. Mesa packs two PBE words per target
+ * (ROGUE_NUM_PBESTATE_REG_WORDS_FOR_TRANSFER), so the last three slots are never used. */
+static bool ddk113_cmd_transfer_init(struct ddk113_fwif_cmd_transfer *dst,
+                                     const struct ddk111_fwif_cmd_transfer *src)
+{
+   const struct ddk111_fwif_transfer_regs *r = &src->regs;
+
+   if (r->pbe_wordx_mrty[6] || r->pbe_wordx_mrty[7] || r->pbe_wordx_mrty[8] ||
+       r->isp_render > UINT32_MAX)
+      return false;
+
+   *dst = (struct ddk113_fwif_cmd_transfer){
+      .regs = {
+         .isp_bgobjvals = r->isp_bgobjvals,
+         .usc_pixel_output_ctrl = r->usc_pixel_output_ctrl,
+         .usc_clear_register = { r->usc_clear_register0,
+                                 r->usc_clear_register1,
+                                 r->usc_clear_register2,
+                                 r->usc_clear_register3 },
+         .isp_mtile_size = r->isp_mtile_size,
+         .isp_render_origin = r->isp_render_origin,
+         .isp_ctl = r->isp_ctl,
+         .isp_aa = r->isp_aa,
+         .event_pixel_pds_info = r->event_pixel_pds_info,
+         .event_pixel_pds_code = r->event_pixel_pds_code,
+         .event_pixel_pds_data = r->event_pixel_pds_data,
+         .isp_render = (uint32_t)r->isp_render,
+         .pds_bgnd0_base = r->pds_bgnd0_base,
+         .pds_bgnd1_base = r->pds_bgnd1_base,
+         .pds_bgnd3_sizeinfo = r->pds_bgnd3_sizeinfo,
+         .isp_mtile_base = r->isp_mtile_base,
+      },
+      .flags = src->flags,
+   };
+   memcpy(dst->regs.pbe_wordx_mrty, r->pbe_wordx_mrty, sizeof(dst->regs.pbe_wordx_mrty));
+
+   return true;
+}
+#endif
+
 VkResult pvr_srv_rgx_submit_transfer2(int fd,
                                       void *transfer_context,
                                       uint32_t prepare_count,
@@ -879,9 +1008,12 @@ VkResult pvr_srv_rgx_submit_transfer2(int fd,
                                       int32_t *const update_fence_2d_out,
                                       int32_t *const update_fence_3d_out)
 {
-#if PVR_SRV_DDK_VERSION != 111
-   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
-   return PVR_SRV_UNPORTED("RGXTQ SubmitTransfer");
+#if PVR_SRV_DDK_VERSION == 113
+   if (!pvr_env_once("PVR_T220_ENABLE_RENDER")) {
+      return vk_errorf(NULL,
+                       VK_ERROR_FEATURE_NOT_PRESENT,
+                       "RGXTQ SubmitTransfer2 is gated; set PVR_T220_ENABLE_RENDER=1");
+   }
 #endif
    VkResult vk_result = VK_SUCCESS;
    uint32_t *fence_counts = calloc(prepare_count, sizeof(uint32_t));
@@ -893,7 +1025,15 @@ VkResult pvr_srv_rgx_submit_transfer2(int fd,
    uint64_t **blocks = calloc(prepare_count, sizeof(uint64_t *));
    uint64_t *pmrs = widen(sync_pmrs, sync_pmr_count);
 
+#if PVR_SRV_DDK_VERSION == 113
+   struct ddk113_fwif_cmd_transfer *cmds113 = calloc(prepare_count, sizeof(*cmds113));
+   uint32_t *sizes113 = calloc(prepare_count, sizeof(uint32_t));
+#endif
+
    if (!fence_counts || !null_ptrs || !update_blocks || !update_offsets ||
+#if PVR_SRV_DDK_VERSION == 113
+       !cmds113 || !sizes113 ||
+#endif
        !update_values || !commands || !blocks || (sync_pmr_count && !pmrs)) {
       vk_result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
       goto out_free;
@@ -908,9 +1048,61 @@ VkResult pvr_srv_rgx_submit_transfer2(int fd,
       update_blocks[i] = h64(blocks[i]);
       update_offsets[i] = h64(update_sync_offset[i]);
       update_values[i] = h64(update_value[i]);
+#if PVR_SRV_DDK_VERSION == 113
+      if (cmd_size[i] != sizeof(struct ddk111_fwif_cmd_transfer) ||
+          !ddk113_cmd_transfer_init(&cmds113[i], (const void *)fw_command[i])) {
+         vk_result = vk_errorf(NULL,
+                               VK_ERROR_INITIALIZATION_FAILED,
+                               "transfer command %u does not fit the 1.13 layout",
+                               i);
+         goto out_free;
+      }
+      commands[i] = h64(&cmds113[i]);
+      sizes113[i] = sizeof(cmds113[i]);
+      if (pvr_env_once("PVR_T220_DUMP_CMD"))
+         ddk113_dump_cmd("CMDTRANSFER", &cmds113[i], sizeof(cmds113[i]));
+#else
       commands[i] = h64(fw_command[i]);
+#endif
    }
 
+#if PVR_SRV_DDK_VERSION == 113
+   if (pvr_env_once("PVR_T220_DRY_KICK")) {
+      vk_result = vk_errorf(NULL, VK_ERROR_FEATURE_NOT_PRESENT, "PVR_T220_DRY_KICK=1");
+      goto out_free;
+   }
+
+   struct ddk113_in_rgxsubmittransfer2 in = {
+      .hTransferContext = h64(transfer_context),
+      .ui32PrepareCount = prepare_count,
+      .pui32ClientUpdateCount = h64(client_update_count),
+      .phUpdateUFOSyncPrimBlock = h64(update_blocks),
+      .pui32UpdateSyncOffset = h64(update_offsets),
+      .pui32UpdateValue = h64(update_values),
+      .hCheckFenceFD = check_fence,
+      .h2DUpdateTimeline = update_timeline_2d,
+      .h3DUpdateTimeline = update_timeline_3d,
+      .puiUpdateFenceName = h64(update_fence_name),
+      .pui32CommandSize = h64(sizes113),
+      .pui8FWCommand = h64(commands),
+      .pui32TQPrepareFlags = h64(tq_prepare_flags),
+      .ui32ExtJobRef = ext_job_ref,
+      .ui32SyncPMRCount = sync_pmr_count,
+      .pui32SyncPMRFlags = h64(sync_pmr_flags),
+      .phSyncPMRs = h64(pmrs),
+   };
+   struct ddk113_out_rgxsubmittransfer2 out = {
+      .h2DUpdateFence = -1,
+      .h3DUpdateFence = -1,
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_RGXTQ,
+                     PVR_SRV_FN_RGXTQ_SUBMITTRANSFER2,
+                     &in,
+                     &out);
+#else
    /* The v1 bridge: the "2" variants are only built without SUPPORT_SERVER_SYNC_IMPL, which
     * this kernel has. No server syncs are passed (all counts 0). */
    struct ddk111_in_rgxsubmittransfer in = {
@@ -949,6 +1141,7 @@ VkResult pvr_srv_rgx_submit_transfer2(int fd,
                      DDK111_BRIDGE_RGXTQ_RGXSUBMITTRANSFER,
                      &in,
                      &out);
+#endif
    if (result || out.eError != PVR_SRV_OK) {
       /* There is no 'retry' VkResult, so treat it as VK_NOT_READY instead. */
       if (result == PVR_SRV_ERROR_RETRY || out.eError == PVR_SRV_ERROR_RETRY)
@@ -970,6 +1163,10 @@ out_free:
    for (uint32_t i = 0; blocks && i < prepare_count; i++)
       free(blocks[i]);
    free(blocks);
+#if PVR_SRV_DDK_VERSION == 113
+   free(cmds113);
+   free(sizes113);
+#endif
    free(commands);
    free(update_values);
    free(update_offsets);
@@ -997,10 +1194,75 @@ pvr_srv_rgx_create_compute_context(int fd,
                                    uint32_t max_deadline_ms,
                                    void **const compute_context_out)
 {
-#if PVR_SRV_DDK_VERSION != 111
-   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
-   return PVR_SRV_UNPORTED("RGXCMP CreateComputeContext");
-#endif
+#if PVR_SRV_DDK_VERSION == 113
+   /*
+    * 1.13's CreateComputeContext is closer to what this winsys already wants
+    * than 1.11's was: ui64RobustnessAddress, ui32ContextFlags and
+    * ui32MaxDeadlineMS are bridge fields here, where 1.11 had to fold the
+    * robustness address into the static state and drop the other two.  1.11
+    * also carried an sResumeSignalAddr that 1.13 does not have.
+    *
+    * What still has to be translated is the static state itself.  Mesa hands
+    * us the 1.17 shape (56 bytes, 7 registers, no CDM_CONTEXT_STATE_BASE_ADDR);
+    * 1.13 wants 64 bytes with that register first.  Proven sizes, see
+    * probe/abi_check_fwif113.c.
+    */
+   const struct rogue_fwif_static_computecontext_state *state117 =
+      (const void *)static_compute_context_state;
+   struct ddk113_fwif_static_computecontext_state state = { 0 };
+
+   if (static_compute_context_state_size != sizeof(*state117)) {
+      return vk_errorf(NULL, VK_ERROR_INITIALIZATION_FAILED,
+                       "static compute context state is %u bytes, expected %zu",
+                       static_compute_context_state_size, sizeof(*state117));
+   }
+
+   /*
+    * cdm_context_state_base_addr is deliberately left at zero.  Mesa's 1.17
+    * static state has no such field because in 1.17 that register travels in
+    * the kick command instead, and img-pvr's working 1.11 port leaves it zero
+    * too.  [SUPUESTO for 1.13] If a compute kick ever faults on a null context
+    * state base, this is the first thing to suspect.
+    */
+   state.ctx_switch_regs.cdm_context_pds0 = state117->ctx_switch_regs.cdm_context_pds0;
+   state.ctx_switch_regs.cdm_context_pds1 = state117->ctx_switch_regs.cdm_context_pds1;
+   state.ctx_switch_regs.cdm_terminate_pds = state117->ctx_switch_regs.cdm_terminate_pds;
+   state.ctx_switch_regs.cdm_terminate_pds1 = state117->ctx_switch_regs.cdm_terminate_pds1;
+   state.ctx_switch_regs.cdm_resume_pds0 = state117->ctx_switch_regs.cdm_resume_pds0;
+   state.ctx_switch_regs.cdm_context_pds0_b = state117->ctx_switch_regs.cdm_context_pds0_b;
+   state.ctx_switch_regs.cdm_resume_pds0_b = state117->ctx_switch_regs.cdm_resume_pds0_b;
+
+   struct ddk113_in_rgxcreatecomputecontext in = {
+      .ui32Priority = priority,
+      .ui32FrameworkCmdize = RF_CMD_SIZE(reset_framework_cmd_size),
+      .psFrameworkCmd = RF_CMD(reset_framework_cmd_size, reset_framework_cmd),
+      .hPrivData = h64(priv_data),
+      .ui32StaticComputeContextStateSize = sizeof(state),
+      .psStaticComputeContextState = h64(&state),
+      .ui32PackedCCBSizeU88 = ddk111_ccb_sizes(packed_ccb_size, 1),
+      .ui32ContextFlags = context_flags,
+      .ui64RobustnessAddress = robustness_address,
+      .ui32MaxDeadlineMS = max_deadline_ms,
+   };
+   struct ddk113_out_rgxcreatecomputecontext out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_RGXCMP,
+                     PVR_SRV_FN_RGXCMP_CREATECOMPUTECONTEXT,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
+      return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
+                           "PVR_SRV_BRIDGE_RGXCMP_RGXCREATECOMPUTECONTEXT",
+                           out);
+   }
+
+   *compute_context_out = h_ptr(out.hComputeContext);
+
+   return VK_SUCCESS;
+#else
    const struct rogue_fwif_static_computecontext_state *state117 =
       (const void *)static_compute_context_state;
    struct ddk111_fwif_static_computecontext_state state = {
@@ -1044,15 +1306,30 @@ pvr_srv_rgx_create_compute_context(int fd,
    *compute_context_out = h_ptr(out.hComputeContext);
 
    return VK_SUCCESS;
+#endif
 }
 
 void pvr_srv_rgx_destroy_compute_context(int fd, void *compute_context)
 {
-#if PVR_SRV_DDK_VERSION != 111
-   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
-   PVR_SRV_UNPORTED("RGXCMP DestroyComputeContext");
-   return;
-#endif
+#if PVR_SRV_DDK_VERSION == 113
+   struct ddk113_in_rgxdestroycomputecontext in = {
+      .hComputeContext = h64(compute_context),
+   };
+   struct ddk113_out_rgxdestroycomputecontext out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result = CALL_DESTROY(fd,
+                     PVR_SRV_BRIDGE_RGXCMP,
+                     PVR_SRV_FN_RGXCMP_DESTROYCOMPUTECONTEXT,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
+      vk_bridge_err(VK_ERROR_UNKNOWN,
+                    "PVR_SRV_BRIDGE_RGXCMP_RGXDESTROYCOMPUTECONTEXT",
+                    out);
+   }
+#else
    struct ddk111_in_rgxdestroycomputecontext in = {
       .hComputeContext = h64(compute_context),
    };
@@ -1070,9 +1347,16 @@ void pvr_srv_rgx_destroy_compute_context(int fd, void *compute_context)
                     "PVR_SRV_BRIDGE_RGXCMP_RGXDESTROYCOMPUTECONTEXT",
                     out);
    }
+#endif
 }
 
-/* 1.11's compute kick takes no sync PMRs, work group counts or deadline. */
+/*
+ * The compute kick: the one call that actually puts work on the GPU.
+ *
+ * 1.11's compute kick takes no sync PMRs, work group counts or deadline.
+ * 1.13's takes the last three and still takes no sync PMRs, so each version
+ * marshals its own struct; see the 1.13 branch for the field-by-field story.
+ */
 VkResult pvr_srv_rgx_kick_compute2(int fd,
                                    void *compute_context,
                                    uint32_t client_update_count,
@@ -1094,10 +1378,160 @@ VkResult pvr_srv_rgx_kick_compute2(int fd,
                                    char *update_fence_name,
                                    int32_t *const update_fence_out)
 {
-#if PVR_SRV_DDK_VERSION != 111
+#if PVR_SRV_DDK_VERSION == 113
+   /*
+    * RGXKickCDM2, bridge (129, 6).  Four differences from the 1.11 call this
+    * fork was written against, all of them read off the kernel's own generated
+    * header (generated/rogue/rgxcmp_bridge/common_rgxcmp_bridge.h) and proved
+    * by probe/abi_check_ddk113.c:
+    *
+    *   - sizeof(struct ddk113_in_rgxkickcdm2) == 92.  That is also the
+    *     in-size the stock vendor client passes for this call. [VERIFICADO]
+    *   - There is no ui32ClientFenceCount / ui32ServerSyncCount pair: 1.13
+    *     dropped client fences and server syncs from the compute kick, so the
+    *     only pre-condition left is the check fence fd.
+    *   - ui32NumOfWorkgroups, ui32NumOfWorkitems and ui64DeadlineInus are real
+    *     bridge fields.  1.11 had nowhere to put them and this winsys was
+    *     dropping them on the floor.
+    *   - There are no sync PMR fields at all.  A caller asking for PMR
+    *     sync-on-kick cannot be served, so it is told, rather than having its
+    *     request silently ignored.
+    *
+    * ui32ClientCacheOpSeqNum is 0, which means "no cache-op dependency".  This
+    * platform has no cache coherency in either direction (connect capability
+    * flags 0x200, no bit 0..2), so a caller that wrote the control stream or
+    * the shader data with the CPU must have flushed it with CACHE/CACHEOPQUEUE
+    * before getting here; passing that call's sequence number instead of 0
+    * would let the firmware order the kick behind the flush.  The Mesa-facing
+    * signature has no parameter for it.  [PENDIENTE, see FASE4 §]
+    */
+   if (sync_pmr_count != 0) {
+      return vk_errorf(NULL,
+                       VK_ERROR_FEATURE_NOT_PRESENT,
+                       "RGXKickCDM2 on Services DDK 1.13 has no sync PMR "
+                       "fields; refusing to drop %u of them silently",
+                       sync_pmr_count);
+   }
+
+   if (!cdm_cmd || !compute_context) {
+      return vk_errorf(NULL,
+                       VK_ERROR_INITIALIZATION_FAILED,
+                       "RGXKickCDM2 needs both a compute context and a "
+                       "command");
+   }
+
+   /*
+    * Translate the command, because the two DDKs disagree about where the
+    * control stream address lives and getting that wrong is not a soft error:
+    * with byte 8 left at zero the CDM fetches its stream from 0x0 and the GPU
+    * takes a page fault plus an HWR [VERIFICADO on a SM-T220, 2026-12-23].
+    *
+    *   1.11 (what pvr_arch_srv_job_compute.c builds, 64 bytes):
+    *     tpu_border_colour_table@0, tpu_yuv_csc_table@8, tpu@16,
+    *     cdm_ctrl_stream_base@24, then cdm_resume_pds1, flags,
+    *     num_temp_regions and five unknown words.
+    *   1.13 (what this kernel wants, 32 bytes):
+    *     tpu_border_colour_table@0, cdm_ctrl_stream_base@8, u32 TPU@16,
+    *     u32 CDM_CONTEXT_PDS1@20, cdm_context_state_base_addr@24.
+    *
+    * So the stream address moves from byte 24 to byte 8 and the command gets
+    * half as long.  The firmware's align-check table fixes the 32; a command of
+    * any other length must not reach the server, which would copy ui32CmdSize
+    * bytes into a CCB slot sized by its own idea of the struct.
+    */
+   struct ddk113_fwif_cmd_compute cmd113;
+
+   if (cmd_size == sizeof(struct ddk111_fwif_cmd_compute)) {
+      const struct ddk111_fwif_cmd_compute *src = (const void *)cdm_cmd;
+
+      ddk113_cdm_cmd_init(&cmd113, src->regs.cdm_ctrl_stream_base);
+      cmd113.tpu_border_colour_table = src->regs.tpu_border_colour_table;
+      cmd113.ui32CDMResumePDS1 = src->cdm_resume_pds1;
+      /*
+       * src->regs.tpu is a u64 in 1.11 and a u32 here.  GE8320 does have BRN
+       * 49927 (common/device_info/ge8320.h), so Mesa always sends CR_TPU for
+       * it, from a single stream dword: it fits.  Refuse rather than truncate
+       * if that ever stops being true.
+       */
+      if (src->regs.tpu > UINT32_MAX) {
+         return vk_errorf(NULL,
+                          VK_ERROR_INITIALIZATION_FAILED,
+                          "CR_TPU 0x%" PRIx64 " does not fit the 1.13 command",
+                          (uint64_t)src->regs.tpu);
+      }
+      cmd113.ui32TPU = (uint32_t)src->regs.tpu;
+      /*
+       * tpu_yuv_csc_table has no slot in the 1.13 command.  It is only read by
+       * a YUV sampler, which nothing in this path sets up, so dropping a zero
+       * is fine and dropping anything else is not.
+       */
+      if (src->regs.tpu_yuv_csc_table != 0 && !cmd113.tpu_border_colour_table) {
+         mesa_logd("pvrsrvkm: dropping tpu_yuv_csc_table, no 1.13 slot");
+      }
+   } else if (cmd_size == DDK113_FWIF_CMD_COMPUTE_SIZE) {
+      /* Already 1.13-shaped; a direct caller, not Mesa. */
+      memcpy(&cmd113, cdm_cmd, sizeof(cmd113));
+   } else {
+      return vk_errorf(NULL,
+                       VK_ERROR_INITIALIZATION_FAILED,
+                       "CDM command is %u bytes; expected %zu (1.11 shape, to "
+                       "be translated) or %u (1.13 shape)",
+                       cmd_size,
+                       sizeof(struct ddk111_fwif_cmd_compute),
+                       DDK113_FWIF_CMD_COMPUTE_SIZE);
+   }
+
+   uint64_t *blocks113 =
+      widen(client_update_ufo_sync_prim_block, client_update_count);
+   if (client_update_count && !blocks113)
+      return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   struct ddk113_in_rgxkickcdm2 in113 = {
+      .hComputeContext = h64(compute_context),
+      .ui32ClientCacheOpSeqNum = 0,
+      .ui32ClientUpdateCount = client_update_count,
+      .phClientUpdateUFOSyncPrimBlock = h64(blocks113),
+      .pui32ClientUpdateOffset = h64(client_update_offset),
+      .pui32ClientUpdateValue = h64(client_update_value),
+      .hCheckFenceFd = check_fence,
+      .hUpdateTimeline = update_timeline,
+      .puiUpdateFenceName = h64(update_fence_name),
+      .ui32CmdSize = (uint32_t)sizeof(cmd113),
+      .psDMCmd = h64(&cmd113),
+      .ui32PDumpFlags = pdump_flags,
+      .ui32ExtJobRef = ext_job_ref,
+      .ui32NumOfWorkgroups = num_work_groups,
+      .ui32NumOfWorkitems = num_work_items,
+      .ui64DeadlineInus = max_deadline_us,
+   };
+   struct ddk113_out_rgxkickcdm2 out113 = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result113 = CALL(fd,
+                        PVR_SRV_BRIDGE_RGXCMP,
+                        PVR_SRV_FN_RGXCMP_KICKCDM2,
+                        &in113,
+                        &out113);
+   free(blocks113);
+   if (result113 || out113.eError != PVR_SRV_OK) {
+      /* There is no 'retry' VkResult, so treat it as VK_NOT_READY instead. */
+      if (result113 == PVR_SRV_ERROR_RETRY ||
+          out113.eError == PVR_SRV_ERROR_RETRY)
+         return VK_NOT_READY;
+
+      return vk_bridge_err(VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                           "PVR_SRV_BRIDGE_RGXCMP_RGXKICKCDM2",
+                           out113);
+   }
+
+   *update_fence_out = out113.hUpdateFence;
+
+   return VK_SUCCESS;
+#elif PVR_SRV_DDK_VERSION != 111
    /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
    return PVR_SRV_UNPORTED("RGXCMP KickCDM");
-#endif
+#else
    uint64_t *blocks =
       widen(client_update_ufo_sync_prim_block, client_update_count);
    if (client_update_count && !blocks)
@@ -1144,6 +1578,7 @@ VkResult pvr_srv_rgx_kick_compute2(int fd,
    *update_fence_out = out.hUpdateFence;
 
    return VK_SUCCESS;
+#endif
 }
 
 /* 1.17 creates a dataset of ROGUE_FWIF_NUM_RTDATAS render target datas in one call; 1.11
@@ -1188,9 +1623,30 @@ static void pvr_srv_ddk111_render_target_unref(int fd,
 
 uint32_t pvr_srv_rgx_hwrt_data_fw_addr(void *hwrt_data)
 {
+#if PVR_SRV_DDK_VERSION == 113
+   /* 1.13 has no FW address for a HWRTDataSet: the kick takes the kernel handle
+    * directly (hKMHWRTDataSet in PVRSRV_BRIDGE_IN_RGXKICKTA3D2). Callers on this
+    * version should use the handle itself, not this function; see
+    * PVR_PER_ARCH(srv_winsys_render_submit)'s PVR_SRV_DDK_VERSION == 113 branch. */
+   (void)hwrt_data;
+   return 0;
+#else
    return ((struct pvr_srv_ddk111_hwrt_data *)hwrt_data)->fw_addr;
+#endif
 }
 
+/* 1.13 drops the separate RenderTarget object entirely (no RGXCreateRenderTarget call, no
+ * ui32RenderTarget FW address) and creates BOTH double-buffer RTDatas in one bridge call --
+ * out.hKmHwRTDataSet0/hKmHwRTDataSet1, matching ROGUE_FWIF_NUM_RTDATAS == 2 exactly. The per-
+ * element fields (sPMMlistDevVAddr, ssMacrotileArrayDevVAddr, ssRgnHeaderDevVAddr) are inlined
+ * as explicit 0/1 pairs instead of an array; sTailPtrsDevVAddr and ssRTCDevVAddr stay single
+ * (1.11 only ever read index 0 of those too, regardless of loop index -- checked against the
+ * 1.11 code this replaces). [VERIFICADO] against the kernel's own
+ * generated/rogue/rgxta3d_bridge/common_rgxta3d_bridge.h: PVRSRV_BRIDGE_OUT_RGXCREATEHWRTDATASET
+ * has ONLY the two handles and eError -- no FW address field at all. That is not an omission
+ * in our generator: 1.13 moves the HWRT reference out of the firmware command and into the
+ * kick's own bridge payload (hKMHWRTDataSet in PVRSRV_BRIDGE_IN_RGXKICKTA3D2), so the handle
+ * itself is all a 1.13 kick ever needs -- there is no FW address to extract here. */
 VkResult
 pvr_srv_rgx_create_hwrt_dataset(int fd,
                                 uint64_t flipped_multi_sample_ctl,
@@ -1221,10 +1677,61 @@ pvr_srv_rgx_create_hwrt_dataset(int fd,
                                 uint16_t max_rts,
                                 void **hwrt_dataset_out)
 {
-#if PVR_SRV_DDK_VERSION != 111
-   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
-   return PVR_SRV_UNPORTED("RGXTA3D CreateHWRTData");
-#endif
+#if PVR_SRV_DDK_VERSION == 113
+   /* RGXFW_MAX_FREELISTS = 2: local, then global -- same as every other caller in this file. */
+   uint64_t fl[2] = { h64(free_lists[0]), h64(free_lists[1]) };
+
+   struct ddk113_in_rgxcreatehwrtdataset in = {
+      .ssVHeapTableDevVAddr = vheap_table_dev_adds[0].addr,
+      .sPMMlistDevVAddr0 = pm_mlist_dev_addrs[0].addr,
+      .sPMMlistDevVAddr1 = pm_mlist_dev_addrs[1].addr,
+      .phapsFreeLists = h64(fl),
+      .ui32PPPScreen = ppp_screen,
+      .ui64MultiSampleCtl = multi_sample_ctl,
+      .ui64FlippedMultiSampleCtl = flipped_multi_sample_ctl,
+      .ui32TPCStride = tpc_stride,
+      .sTailPtrsDevVAddr = tail_ptrs_dev_addrs[0].addr,
+      .ui32TPCSize = tpc_size,
+      .ui32TEScreen = te_screen,
+      .ui32TEAA = te_aa,
+      .ui32TEMTILE1 = te_mtile1,
+      .ui32TEMTILE2 = te_mtile2,
+      .ui32MTileStride = mtile_stride,
+      .ui32ui32ISPMergeLowerX = isp_merge_lower_x,
+      .ui32ui32ISPMergeLowerY = isp_merge_lower_y,
+      .ui32ui32ISPMergeUpperX = isp_merge_upper_x,
+      .ui32ui32ISPMergeUpperY = isp_merge_upper_y,
+      .ui32ui32ISPMergeScaleX = isp_merge_scale_x,
+      .ui32ui32ISPMergeScaleY = isp_merge_scale_y,
+      .ssMacrotileArrayDevVAddr0 = macrotile_array_dev_addrs[0].addr,
+      .ssMacrotileArrayDevVAddr1 = macrotile_array_dev_addrs[1].addr,
+      .ssRgnHeaderDevVAddr0 = rgn_header_dev_addrs[0].addr,
+      .ssRgnHeaderDevVAddr1 = rgn_header_dev_addrs[1].addr,
+      .ssRTCDevVAddr = rtc_dev_addrs[0].addr,
+      .ui64uiRgnHeaderSize = rgn_header_size,
+      .ui32ui32ISPMtileSize = isp_mtile_size,
+      .ui16MaxRTs = max_rts,
+   };
+   struct ddk113_out_rgxcreatehwrtdataset out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_RGXTA3D,
+                     PVR_SRV_FN_RGXTA3D_CREATEHWRTDATASET,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
+      return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
+                           "PVR_SRV_BRIDGE_RGXTA3D_RGXCREATEHWRTDATASET",
+                           out);
+   }
+
+   hwrt_dataset_out[0] = (void *)(uintptr_t)out.hKmHwRTDataSet0;
+   hwrt_dataset_out[1] = (void *)(uintptr_t)out.hKmHwRTDataSet1;
+
+   return VK_SUCCESS;
+#else
    struct pvr_srv_ddk111_render_target *rt = calloc(1, sizeof(*rt));
    if (!rt)
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -1324,15 +1831,31 @@ pvr_srv_rgx_create_hwrt_dataset(int fd,
    pvr_srv_ddk111_render_target_unref(fd, rt);
 
    return vk_result;
+#endif
 }
 
 void pvr_srv_rgx_destroy_hwrt_dataset(int fd, void *hwrt_dataset)
 {
-#if PVR_SRV_DDK_VERSION != 111
-   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
-   PVR_SRV_UNPORTED("RGXTA3D DestroyHWRTData");
+#if PVR_SRV_DDK_VERSION == 113
+   struct ddk113_in_rgxdestroyhwrtdataset in = {
+      .hKmHwRTDataSet = (uint64_t)(uintptr_t)hwrt_dataset,
+   };
+   struct ddk113_out_rgxdestroyhwrtdataset out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result = CALL_DESTROY(fd,
+                     PVR_SRV_BRIDGE_RGXTA3D,
+                     PVR_SRV_FN_RGXTA3D_DESTROYHWRTDATASET,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
+      vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
+                    "PVR_SRV_BRIDGE_RGXTA3D_RGXDESTROYHWRTDATASET",
+                    out);
+   }
    return;
-#endif
+#else
    struct pvr_srv_ddk111_hwrt_data *data = hwrt_dataset;
    struct ddk111_in_rgxdestroyhwrtdata in = { .hCleanupCookie = data->cleanup_cookie };
    struct ddk111_out_rgxdestroyhwrtdata out = {
@@ -1352,9 +1875,13 @@ void pvr_srv_rgx_destroy_hwrt_dataset(int fd, void *hwrt_dataset)
 
    pvr_srv_ddk111_render_target_unref(fd, data->rt);
    free(data);
+#endif
 }
 
-/* 1.11 has no memory context private data argument here. */
+/* 1.13 adds hMemCtxPrivData up front -- the free list's own memory context,
+ * which 1.11 did not pass on this call at all. Field order/names otherwise
+ * match 1.11 one for one (just without the doubled "ui32ui32" prefix 1.11
+ * uses); proven against the kernel in probe/abi_check_ddk113.c. */
 VkResult pvr_srv_rgx_create_free_list(int fd,
                                       void *mem_ctx_priv_data,
                                       uint32_t max_free_list_pages,
@@ -1368,10 +1895,38 @@ VkResult pvr_srv_rgx_create_free_list(int fd,
                                       uint64_t pmr_offset,
                                       void **const cleanup_cookie_out)
 {
-#if PVR_SRV_DDK_VERSION != 111
-   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
-   return PVR_SRV_UNPORTED("RGXTA3D CreateFreeList");
-#endif
+#if PVR_SRV_DDK_VERSION == 113
+   struct ddk113_in_rgxcreatefreelist in = {
+      .hMemCtxPrivData = h64(mem_ctx_priv_data),
+      .ui32MaxFLPages = max_free_list_pages,
+      .ui32InitFLPages = init_free_list_pages,
+      .ui32GrowFLPages = grow_free_list_pages,
+      .ui32GrowParamThreshold = grow_param_threshold,
+      .hsGlobalFreeList = h64(global_free_list),
+      .bbFreeListCheck = free_list_check,
+      .spsFreeListDevVAddr = free_list_dev_addr.addr,
+      .hsFreeListPMR = h64(free_list_pmr),
+      .uiPMROffset = pmr_offset,
+   };
+   struct ddk113_out_rgxcreatefreelist out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_RGXTA3D,
+                     PVR_SRV_FN_RGXTA3D_CREATEFREELIST,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
+      return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
+                           "PVR_SRV_BRIDGE_RGXTA3D_RGXCREATEFREELIST",
+                           out);
+   }
+
+   *cleanup_cookie_out = h_ptr(out.hCleanupCookie);
+
+   return VK_SUCCESS;
+#else
    struct ddk111_in_rgxcreatefreelist in = {
       .ui32ui32MaxFLPages = max_free_list_pages,
       .ui32ui32InitFLPages = init_free_list_pages,
@@ -1401,15 +1956,30 @@ VkResult pvr_srv_rgx_create_free_list(int fd,
    *cleanup_cookie_out = h_ptr(out.hCleanupCookie);
 
    return VK_SUCCESS;
+#endif
 }
 
 void pvr_srv_rgx_destroy_free_list(int fd, void *cleanup_cookie)
 {
-#if PVR_SRV_DDK_VERSION != 111
-   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
-   PVR_SRV_UNPORTED("RGXTA3D DestroyFreeList");
+#if PVR_SRV_DDK_VERSION == 113
+   struct ddk113_in_rgxdestroyfreelist in = { .hCleanupCookie = h64(cleanup_cookie) };
+   struct ddk113_out_rgxdestroyfreelist out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result = CALL_DESTROY(fd,
+                             PVR_SRV_BRIDGE_RGXTA3D,
+                             PVR_SRV_FN_RGXTA3D_DESTROYFREELIST,
+                             &in,
+                             &out);
+
+   if (result || out.eError != PVR_SRV_OK) {
+      vk_bridge_err(VK_ERROR_UNKNOWN,
+                    "PVR_SRV_BRIDGE_RGXTA3D_RGXDESTROYFREELIST",
+                    out);
+   }
    return;
-#endif
+#else
    struct ddk111_in_rgxdestroyfreelist in = { .hCleanupCookie = h64(cleanup_cookie) };
    struct ddk111_out_rgxdestroyfreelist out = {
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
@@ -1426,11 +1996,25 @@ void pvr_srv_rgx_destroy_free_list(int fd, void *cleanup_cookie)
                     "PVR_SRV_BRIDGE_RGXTA3D_RGXDESTROYFREELIST",
                     out);
    }
+#endif
 }
 
 /* The caller passes Mesa's 1.17 static render state, which carries the TA context switch
  * registers; 1.11 takes those on their own (pRegs) and a static state with the robustness
- * address and the two deadlines. 1.11 has no call stack depth or context flags. */
+ * address and the two deadlines. 1.11 has no call stack depth or context flags.
+ *
+ * 1.13's RGXCreateRenderContext payload has no separate ctx-switch-regs field at
+ * all: the TA registers travel inside the static render context state itself,
+ * one copy (184 bytes, not per-core-array like Mesa's), matching
+ * fw-api/pvr_rogue_fwif_ddk113.h ddk113_fwif_static_rendercontext_state, which
+ * probe/abi_check_fwif113.c proves field-by-field and size-for-size against
+ * the kernel's RGXFWIF_STATIC_RENDERCONTEXT_STATE and
+ * RGXFWIF_TAREGISTERS_CSWITCH. call_stack_depth has no 1.13 field either (same
+ * as 1.11 -- it is implied by the VDM call stack address). ui32MaxTADeadlineMS/
+ * ui32Max3DDeadlineMS are passed straight from Mesa's UINT32_MAX-for-unlimited
+ * convention: [SUPUESTO] unlike 1.11 (measured: 0 means unlimited there, not
+ * UINT32_MAX), 1.13's own deadline fields have never been exercised, so there
+ * is no measurement yet to justify translating them the same way. */
 VkResult
 pvr_srv_rgx_create_render_context(int fd,
                                   uint32_t priority,
@@ -1448,10 +2032,74 @@ pvr_srv_rgx_create_render_context(int fd,
                                   uint32_t max_frag_deadline_ms,
                                   void **const render_context_out)
 {
-#if PVR_SRV_DDK_VERSION != 111
-   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
-   return PVR_SRV_UNPORTED("RGXTA3D CreateRenderContext");
-#endif
+#if PVR_SRV_DDK_VERSION == 113
+   (void)call_stack_depth;
+
+   const struct rogue_fwif_static_rendercontext_state *state117 =
+      (const void *)static_render_context_state;
+   const struct rogue_fwif_ta_regs_cswitch *regs117 = &state117->ctx_switch_geom_regs[0];
+   struct ddk113_fwif_static_rendercontext_state state = { 0 };
+
+   if (static_render_context_state_size != sizeof(*state117)) {
+      return vk_errorf(NULL, VK_ERROR_INITIALIZATION_FAILED,
+                       "static render context state is %u bytes, expected %zu",
+                       static_render_context_state_size, sizeof(*state117));
+   }
+
+   state.ctx_switch_regs.vdm_context_state_base_addr =
+      regs117->vdm_context_state_base_addr;
+   state.ctx_switch_regs.vdm_context_state_resume_addr =
+      regs117->vdm_context_state_resume_addr;
+   state.ctx_switch_regs.ta_context_state_base_addr =
+      regs117->ta_context_state_base_addr;
+   for (uint32_t i = 0; i < ARRAY_SIZE(state.ctx_switch_regs.ta_state); i++) {
+      state.ctx_switch_regs.ta_state[i].vdm_context_store_task0 =
+         regs117->ta_state[i].vdm_context_store_task0;
+      state.ctx_switch_regs.ta_state[i].vdm_context_store_task1 =
+         regs117->ta_state[i].vdm_context_store_task1;
+      state.ctx_switch_regs.ta_state[i].vdm_context_store_task2 =
+         regs117->ta_state[i].vdm_context_store_task2;
+      state.ctx_switch_regs.ta_state[i].vdm_context_resume_task0 =
+         regs117->ta_state[i].vdm_context_resume_task0;
+      state.ctx_switch_regs.ta_state[i].vdm_context_resume_task1 =
+         regs117->ta_state[i].vdm_context_resume_task1;
+      state.ctx_switch_regs.ta_state[i].vdm_context_resume_task2 =
+         regs117->ta_state[i].vdm_context_resume_task2;
+   }
+
+   struct ddk113_in_rgxcreaterendercontext in = {
+      .ui32Priority = priority,
+      .sVDMCallStackAddr = vdm_callstack_addr.addr,
+      .ui32FrameworkCmdSize = RF_CMD_SIZE(reset_framework_cmd_size),
+      .psFrameworkCmd = RF_CMD(reset_framework_cmd_size, reset_framework_cmd),
+      .hPrivData = h64(priv_data),
+      .ui32StaticRenderContextStateSize = sizeof(state),
+      .psStaticRenderContextState = h64(&state),
+      .ui32PackedCCBSizeU8888 = ddk111_ccb_sizes(packed_ccb_size, 2),
+      .ui32ContextFlags = context_flags,
+      .ui64RobustnessAddress = robustness_address,
+      .ui32MaxTADeadlineMS = max_geom_deadline_ms,
+      .ui32Max3DDeadlineMS = max_frag_deadline_ms,
+   };
+   struct ddk113_out_rgxcreaterendercontext out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_RGXTA3D,
+                     PVR_SRV_FN_RGXTA3D_CREATERENDERCONTEXT,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
+      return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
+                           "PVR_SRV_BRIDGE_RGXTA3D_RGXCREATERENDERCONTEXT",
+                           out);
+   }
+
+   *render_context_out = h_ptr(out.hRenderContext);
+
+   return VK_SUCCESS;
+#else
    const struct rogue_fwif_static_rendercontext_state *state117 =
       (const void *)static_render_context_state;
    const struct rogue_fwif_ta_regs_cswitch *regs117 = &state117->ctx_switch_geom_regs[0];
@@ -1513,15 +2161,29 @@ pvr_srv_rgx_create_render_context(int fd,
    *render_context_out = h_ptr(out.hRenderContext);
 
    return VK_SUCCESS;
+#endif
 }
 
 void pvr_srv_rgx_destroy_render_context(int fd, void *render_context)
 {
-#if PVR_SRV_DDK_VERSION != 111
-   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
-   PVR_SRV_UNPORTED("RGXTA3D DestroyRenderContext");
+#if PVR_SRV_DDK_VERSION == 113
+   struct ddk113_in_rgxdestroyrendercontext in = { .hCleanupCookie = h64(render_context) };
+   struct ddk113_out_rgxdestroyrendercontext out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result = CALL_DESTROY(fd,
+                     PVR_SRV_BRIDGE_RGXTA3D,
+                     PVR_SRV_FN_RGXTA3D_DESTROYRENDERCONTEXT,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
+      vk_bridge_err(VK_ERROR_UNKNOWN,
+                    "PVR_SRV_BRIDGE_RGXTA3D_RGXDESTROYRENDERCONTEXT",
+                    out);
+   }
    return;
-#endif
+#else
    struct ddk111_in_rgxdestroyrendercontext in = { .hCleanupCookie = h64(render_context) };
    struct ddk111_out_rgxdestroyrendercontext out = {
       .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
@@ -1537,11 +2199,82 @@ void pvr_srv_rgx_destroy_render_context(int fd, void *render_context)
                     "PVR_SRV_BRIDGE_RGXTA3D_RGXDESTROYRENDERCONTEXT",
                     out);
    }
+#endif
 }
 
 /* 1.11 names the depth and stencil buffers apart (the combined ZS buffer goes in as Z) and
  * the HWRT data by its cleanup cookie; it also takes 3D fences (none here), a cache-op
  * sequence number and whether this TA is the last of the scene. */
+/* RGXKICKTA3D2's payload is the biggest single struct ported in this fork, but the shape
+ * is solid: read straight from the kernel's generated/rogue/rgxta3d_bridge/common_rgxta3d_bridge.h
+ * via DDK113_BRIDGE_RGXTA3D (abi-checked), not guessed. 1.13 drops bbLastTAInScene,
+ * ui32ServerTASyncPrims/ui32Server3DSyncPrims, ui32Client3DFenceCount and hSBuffer (none of
+ * those exist in the 1.13 struct); hKMHWRTDataSet takes the handle created by
+ * pvr_srv_rgx_create_hwrt_dataset() directly -- no cleanup-cookie indirection, no FW address
+ * (see that function's comment). The commands inside cmd_geom/
+ * cmd_frag_pr/cmd_frag are laid out as measured, see fw-api/pvr_rogue_fwif_ddk113.h PART C.
+ * Still gated behind PVR_T220_ENABLE_RENDER=1 while rendering is being brought up. */
+/* Mesa builds the commands 1.11-shaped; 1.13 keeps the values and moves them
+ * (fw-api/pvr_rogue_fwif_ddk113.h PART C, measured).  The registers 1.13 lacks
+ * (YUV CSC table, pixel event code, VDM sync) are at firmware-known offsets in
+ * the heap carveouts, see FWIF_*_OFFSET_BYTES in pvr_srv.h. */
+static void ddk113_cmd_ta_init(struct ddk113_fwif_cmd_ta *dst,
+                               const struct ddk111_fwif_cmd_ta *src)
+{
+   *dst = (struct ddk113_fwif_cmd_ta){
+      .regs = {
+         .vdm_ctrl_stream_base = src->regs.vdm_ctrl_stream_base,
+         .tpu_border_colour_table = src->regs.tpu_border_colour_table,
+         .ppp_ctrl = (uint32_t)src->regs.ppp_ctrl,
+         .te_psg = (uint32_t)src->regs.te_psg,
+         .tpu = (uint32_t)src->regs.tpu,
+         .vdm_context_resume_task0_size =
+            (uint32_t)src->regs.vdm_context_resume_task0_size,
+         .pds_ctrl = (uint32_t)src->regs.pds_ctrl,
+      },
+      .flags = src->flags,
+      .partial_render_ta_3d_fence = {
+         .ufo_addr = src->partial_render_ta_3d_fence.ufo_addr,
+         .value = src->partial_render_ta_3d_fence.value,
+      },
+   };
+}
+
+static void ddk113_cmd_3d_init(struct ddk113_fwif_cmd_3d *dst,
+                               const struct ddk111_fwif_cmd_3d *src)
+{
+   const struct ddk111_fwif_3d_regs *r = &src->regs;
+
+   *dst = (struct ddk113_fwif_cmd_3d){
+      .regs = {
+         .usc_pixel_output_ctrl = r->usc_pixel_output_ctrl,
+         .isp_bgobjdepth = r->isp_bgobjdepth,
+         .isp_bgobjvals = r->isp_bgobjvals,
+         .isp_aa = r->isp_aa,
+         .isp_ctl = r->isp_ctl,
+         .tpu = r->tpu,
+         .event_pixel_pds_info = r->event_pixel_pds_info,
+         .event_pixel_pds_data = r->event_pixel_pds_data,
+         .isp_scissor_base = r->isp_scissor_base,
+         .isp_dbias_base = r->isp_dbias_base,
+         .isp_oclqry_base = r->isp_oclqry_base,
+         .isp_zlsctl = r->isp_zlsctl,
+         .isp_zload_store_base = r->isp_zload_store_base,
+         .isp_stencil_load_store_base = r->isp_stencil_load_store_base,
+         .tpu_border_colour_table = r->tpu_border_colour_table,
+      },
+      .flags = src->flags,
+      .zls_stride = src->unknown_140[0],
+      .sls_stride = src->unknown_140[1],
+   };
+   memcpy(dst->regs.usc_clear_register,
+          r->usc_clear_register,
+          sizeof(dst->regs.usc_clear_register));
+   memcpy(dst->regs.pbe_word, r->pbe_word, sizeof(dst->regs.pbe_word));
+   memcpy(dst->regs.pds_bgnd, r->pds_bgnd, sizeof(dst->regs.pds_bgnd));
+   memcpy(dst->regs.pds_pr_bgnd, r->pds_pr_bgnd, sizeof(dst->regs.pds_pr_bgnd));
+}
+
 VkResult pvr_srv_rgx_kick_render2(int fd,
                                   void *render_ctx,
                                   uint32_t client_geom_fence_count,
@@ -1591,10 +2324,189 @@ VkResult pvr_srv_rgx_kick_render2(int fd,
                                   uint32_t num_mrts,
                                   uint64_t deadline)
 {
-#if PVR_SRV_DDK_VERSION != 111
-   /* Job bridges are still 1.11-shaped; see pvr_srv_bridge_sel.h. */
-   return PVR_SRV_UNPORTED("RGXTA3D KickTA3D");
-#endif
+#if PVR_SRV_DDK_VERSION == 113
+   if (!pvr_env_once("PVR_T220_ENABLE_RENDER")) {
+      return vk_errorf(NULL,
+                       VK_ERROR_FEATURE_NOT_PRESENT,
+                       "RGXTA3D KickTA3D2 is ported but unconfirmed on DDK 1.13 "
+                       "(see fw-api/pvr_rogue_fwif_ddk113.h PART C); set "
+                       "PVR_T220_ENABLE_RENDER=1 to try it anyway");
+   }
+
+   /* Translate what pvr_arch_srv_job_render.c built 1.11-shaped. A direct caller may pass an
+    * already 1.13-shaped buffer of the exact native size instead. */
+   struct ddk113_fwif_cmd_ta cmd113_ta = { 0 };
+   struct ddk113_fwif_cmd_3d cmd113_pr = { 0 };
+   struct ddk113_fwif_cmd_3d cmd113_frag = { 0 };
+
+   if (!cmd_geom || cmd_geom_size != sizeof(struct ddk111_fwif_cmd_ta)) {
+      if (cmd_geom && cmd_geom_size == sizeof(cmd113_ta)) {
+         memcpy(&cmd113_ta, cmd_geom, sizeof(cmd113_ta));
+      } else {
+         return vk_errorf(NULL,
+                          VK_ERROR_INITIALIZATION_FAILED,
+                          "RGXKickTA3D2: geometry command is %u bytes, "
+                          "expected %zu (1.11-shaped, to translate) or %zu "
+                          "(already 1.13-shaped)",
+                          cmd_geom_size,
+                          sizeof(struct ddk111_fwif_cmd_ta),
+                          sizeof(cmd113_ta));
+      }
+   } else {
+      const struct ddk111_fwif_cmd_ta *src = (const void *)cmd_geom;
+
+      ddk113_cmd_ta_init(&cmd113_ta, src);
+   }
+
+   if (kick_pr) {
+      if (!cmd_frag_pr || cmd_frag_pr_size != sizeof(struct ddk111_fwif_cmd_3d)) {
+         if (cmd_frag_pr && cmd_frag_pr_size == sizeof(cmd113_pr)) {
+            memcpy(&cmd113_pr, cmd_frag_pr, sizeof(cmd113_pr));
+         } else {
+            return vk_errorf(NULL,
+                             VK_ERROR_INITIALIZATION_FAILED,
+                             "RGXKickTA3D2: PR command is %u bytes, expected "
+                             "%zu or %zu",
+                             cmd_frag_pr_size,
+                             sizeof(struct ddk111_fwif_cmd_3d),
+                             sizeof(cmd113_pr));
+         }
+      } else {
+         const struct ddk111_fwif_cmd_3d *src = (const void *)cmd_frag_pr;
+         ddk113_cmd_3d_init(&cmd113_pr, src);
+      }
+   }
+
+   if (kick_frag && cmd_frag_size) {
+      if (cmd_frag_size != sizeof(struct ddk111_fwif_cmd_3d)) {
+         if (cmd_frag && cmd_frag_size == sizeof(cmd113_frag)) {
+            memcpy(&cmd113_frag, cmd_frag, sizeof(cmd113_frag));
+         } else {
+            return vk_errorf(NULL,
+                             VK_ERROR_INITIALIZATION_FAILED,
+                             "RGXKickTA3D2: 3D command is %u bytes, expected "
+                             "%zu or %zu",
+                             cmd_frag_size,
+                             sizeof(struct ddk111_fwif_cmd_3d),
+                             sizeof(cmd113_frag));
+         }
+      } else {
+         const struct ddk111_fwif_cmd_3d *src = (const void *)cmd_frag;
+         ddk113_cmd_3d_init(&cmd113_frag, src);
+      }
+   }
+
+   VkResult vk_result = VK_SUCCESS;
+   uint64_t *ta_fence_blocks =
+      widen(client_geom_fence_sync_prim_block, client_geom_fence_count);
+   uint64_t *ta_update_blocks =
+      widen(client_geom_update_sync_prim_block, client_geom_update_count);
+   uint64_t *frag_update_blocks =
+      widen(client_frag_update_sync_prim_block, client_frag_update_count);
+   uint64_t *pmrs = widen(sync_pmrs, sync_pmr_count);
+
+   if ((client_geom_fence_count && !ta_fence_blocks) ||
+       (client_geom_update_count && !ta_update_blocks) ||
+       (client_frag_update_count && !frag_update_blocks) ||
+       (sync_pmr_count && !pmrs)) {
+      vk_result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto out_free_113;
+   }
+
+   struct ddk113_in_rgxkickta3d2 in = {
+      .hRenderContext = h64(render_ctx),
+      .ui32ClientCacheOpSeqNum = 0,
+      .ui32ClientTAFenceCount = client_geom_fence_count,
+      .phClientTAFenceSyncPrimBlock = h64(ta_fence_blocks),
+      .pui32ClientTAFenceSyncOffset = h64(client_geom_fence_sync_offset),
+      .pui32ClientTAFenceValue = h64(client_geom_fence_value),
+      .ui32ClientTAUpdateCount = client_geom_update_count,
+      .phClientTAUpdateSyncPrimBlock = h64(ta_update_blocks),
+      .pui32ClientTAUpdateSyncOffset = h64(client_geom_update_sync_offset),
+      .pui32ClientTAUpdateValue = h64(client_geom_update_value),
+      .ui32Client3DUpdateCount = client_frag_update_count,
+      .phClient3DUpdateSyncPrimBlock = h64(frag_update_blocks),
+      .pui32Client3DUpdateSyncOffset = h64(client_frag_update_sync_offset),
+      .pui32Client3DUpdateValue = h64(client_frag_update_value),
+      .hPRFenceUFOSyncPrimBlock = h64(pr_fence_ufo_sync_prim_block),
+      .ui32FRFenceUFOSyncOffset = client_pr_fence_ufo_sync_offset,
+      .ui32FRFenceValue = client_pr_fence_value,
+      .hCheckFence = check_fence,
+      .hUpdateTimeline = update_timeline,
+      .puiUpdateFenceName = h64(update_fence_name),
+      .hCheckFence3D = check_fence_frag,
+      .hUpdateTimeline3D = update_timeline_frag,
+      .puiUpdateFenceName3D = h64(update_fence_name_frag),
+      .ui32TACmdSize = sizeof(cmd113_ta),
+      .psTACmd = h64(&cmd113_ta),
+      .ui323DPRCmdSize = kick_pr ? sizeof(cmd113_pr) : 0,
+      .ps3DPRCmd = kick_pr ? h64(&cmd113_pr) : 0,
+      .ui323DCmdSize = (kick_frag && cmd_frag_size) ? sizeof(cmd113_frag) : 0,
+      .ps3DCmd = (kick_frag && cmd_frag_size) ? h64(&cmd113_frag) : 0,
+      .ui32ExtJobRef = ext_job_ref,
+      .bbKickTA = kick_geom,
+      .bbKickPR = kick_pr,
+      .bbKick3D = kick_frag,
+      .bbAbort = abort,
+      .ui32PDumpFlags = pdump_flags,
+      .hKMHWRTDataSet = h64(hw_rt_dataset),
+      .hZSBuffer = h64(zs_buffer),
+      .hMSAAScratchBuffer = h64(msaa_scratch_buffer),
+      .ui32SyncPMRCount = sync_pmr_count,
+      .pui32SyncPMRFlags = h64(sync_pmr_flags),
+      .phSyncPMRs = h64(pmrs),
+      .ui32RenderTargetSize = render_target_size,
+      .ui32NumberOfDrawCalls = num_draw_calls,
+      .ui32NumberOfIndices = num_indices,
+      .ui32NumberOfMRTs = num_mrts,
+      .ui64Deadline = deadline,
+   };
+   struct ddk113_out_rgxkickta3d2 out = {
+      .hUpdateFence = -1,
+      .hUpdateFence3D = -1,
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   if (pvr_env_once("PVR_T220_DUMP_CMD")) {
+      ddk113_dump_cmd("CMDTA", &cmd113_ta, sizeof(cmd113_ta));
+      if (kick_pr)
+         ddk113_dump_cmd("CMD3D_PR", &cmd113_pr, sizeof(cmd113_pr));
+      if (kick_frag && cmd_frag_size)
+         ddk113_dump_cmd("CMD3D", &cmd113_frag, sizeof(cmd113_frag));
+   }
+
+   if (pvr_env_once("PVR_T220_DRY_KICK")) {
+      vk_result = vk_errorf(NULL,
+                            VK_ERROR_FEATURE_NOT_PRESENT,
+                            "PVR_T220_DRY_KICK=1: dumped (if PVR_T220_DUMP_CMD=1 was also set) and returning without the ioctl");
+      goto out_free_113;
+   }
+
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_RGXTA3D,
+                     PVR_SRV_FN_RGXTA3D_KICKTA3D2,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
+      if (result == PVR_SRV_ERROR_RETRY || out.eError == PVR_SRV_ERROR_RETRY)
+         vk_result = VK_NOT_READY;
+      else
+         vk_result = vk_bridge_err(VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                                   "PVR_SRV_BRIDGE_RGXTA3D_RGXKICKTA3D2",
+                                   out);
+      goto out_free_113;
+   }
+
+   *update_fence_out = out.hUpdateFence;
+   *update_fence_frag_out = out.hUpdateFence3D;
+
+out_free_113:
+   free(pmrs);
+   free(frag_update_blocks);
+   free(ta_update_blocks);
+   free(ta_fence_blocks);
+   return vk_result;
+#else
    VkResult vk_result = VK_SUCCESS;
    uint64_t *ta_fence_blocks =
       widen(client_geom_fence_sync_prim_block, client_geom_fence_count);
@@ -1699,4 +2611,5 @@ out_free:
    free(ta_update_blocks);
    free(ta_fence_blocks);
    return vk_result;
+#endif
 }

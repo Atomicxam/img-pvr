@@ -33,6 +33,12 @@ struct pvr_render_target {
 
 /* XCLIPSE: an entry of pvr_device::rt_cache. */
 struct pvr_rt_cache_entry {
+   /* In pvr_device::rt_cache, most recently used first. */
+   struct list_head link;
+
+   /* Graphics sub-commands that hold the entry. Protected by rt_cache_mtx. */
+   uint32_t users;
+
    uint32_t width;
    uint32_t height;
    uint32_t layers;

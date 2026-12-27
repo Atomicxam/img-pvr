@@ -402,8 +402,10 @@ VkResult PVR_PER_ARCH(srv_render_target_dataset_create)(
 
    for (uint32_t i = 0; i < ARRAY_SIZE(srv_rt_dataset->rt_datas); i++) {
       srv_rt_dataset->rt_datas[i].sync_prim = pvr_srv_sync_prim_alloc(srv_ws);
-      if (!srv_rt_dataset->rt_datas[i].sync_prim)
+      if (!srv_rt_dataset->rt_datas[i].sync_prim) {
+         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
          goto err_srv_sync_prim_free;
+      }
    }
 
    srv_rt_dataset->base.ws = ws;
@@ -830,29 +832,21 @@ VkResult PVR_PER_ARCH(srv_winsys_render_submit)(
       struct pvr_srv_sync *srv_wait_sync =
          to_srv_sync(submit_info->geometry.wait);
 
-      if (srv_wait_sync->fd >= 0) {
-         in_geom_fd = os_dupfd_cloexec(srv_wait_sync->fd);
-         if (in_geom_fd == -1) {
-            return vk_errorf(NULL,
-                             VK_ERROR_OUT_OF_HOST_MEMORY,
-                             "dup called on wait sync failed, Errno: %s",
-                             strerror(errno));
-         }
-      }
+      result = pvr_srv_sync_dup_payload(srv_wait_sync, &in_geom_fd);
+      if (result != VK_SUCCESS)
+         return result;
    }
 
    if (submit_info->fragment.wait) {
       struct pvr_srv_sync *srv_wait_sync =
          to_srv_sync(submit_info->fragment.wait);
 
-      if (srv_wait_sync->fd >= 0) {
-         in_frag_fd = os_dupfd_cloexec(srv_wait_sync->fd);
-         if (in_frag_fd == -1) {
-            return vk_errorf(NULL,
-                             VK_ERROR_OUT_OF_HOST_MEMORY,
-                             "dup called on wait sync failed, Errno: %s",
-                             strerror(errno));
-         }
+      result = pvr_srv_sync_dup_payload(srv_wait_sync, &in_frag_fd);
+      if (result != VK_SUCCESS) {
+         if (in_geom_fd >= 0)
+            close(in_geom_fd);
+
+         return result;
       }
    }
 

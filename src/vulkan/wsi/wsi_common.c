@@ -2983,7 +2983,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
 #endif
       }
 
-      if (swapchain->sw) {
+      if (swapchain->sw || wsi->wait_before_present) {
          wsi->WaitForFences(vk_device_to_handle(dev),
                             1, &swapchain->fences[image_index], true, ~0ull);
       }

@@ -85,7 +85,10 @@
 #define PVR_XFB_MAX_DATA_STRIDE 2048U
 
 #define PVR_TEXEL_BUFFER_OFFSET_ALIGNMENT 16U
-#define PVR_UNIFORM_BUFFER_OFFSET_ALIGNMENT 4U
+/* Matches PCO_UBO_ROBUST_WINDOW: bounds checks on uniform buffers are done on
+ * windows of this size, which can then never straddle a page.
+ */
+#define PVR_UNIFORM_BUFFER_OFFSET_ALIGNMENT 64U
 #define PVR_STORAGE_BUFFER_OFFSET_ALIGNMENT 4U
 
 #define PVR_MAX_USER_PLANES 8U

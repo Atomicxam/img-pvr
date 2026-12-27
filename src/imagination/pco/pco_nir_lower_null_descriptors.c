@@ -70,6 +70,14 @@ static nir_def *get_is_null(nir_builder *b,
          return NULL;
 
       nir_tex_instr *tex = nir_instr_as_tex(instr);
+
+      /* Null images are written as a real image that reads as zero, so only
+       * texel buffers need the test. Size queries on a null image return one
+       * instead of zero.
+       */
+      if (tex->sampler_dim != GLSL_SAMPLER_DIM_BUF)
+         return NULL;
+
       nir_def *deref_def = nir_get_tex_src(tex, nir_tex_src_texture_deref);
       if (!deref_def)
          return NULL;

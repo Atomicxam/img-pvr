@@ -45,6 +45,11 @@ _Static_assert(sizeof(IMG_DEVMEM_SIZE_T) == 8, "IMG_DEVMEM_SIZE_T");
 _Static_assert(sizeof(IMG_DEVMEM_ALIGN_T) == 8, "IMG_DEVMEM_ALIGN_T");
 _Static_assert(sizeof(PVRSRV_MEMALLOCFLAGS_T) == 4, "PVRSRV_MEMALLOCFLAGS_T");
 
+/* Composite DDK types kept opaque, with the size baked in by the generator.
+ * Config-dependent, so they are asserted rather than trusted. */
+_Static_assert(sizeof(RGX_HWPERF_BVNC) == 160, "RGX_HWPERF_BVNC");
+_Static_assert(sizeof(RGX_HWPERF_CONFIG_CNTBLK) == 72, "RGX_HWPERF_CONFIG_CNTBLK");
+
 /* Group ids. */
 _Static_assert(DDK113_BRIDGE_GROUP_SRVCORE == PVRSRV_BRIDGE_SRVCORE, "grp srvcore");
 _Static_assert(DDK113_BRIDGE_GROUP_SYNC == PVRSRV_BRIDGE_SYNC, "grp sync");
@@ -1499,6 +1504,68 @@ _Static_assert(offsetof(struct ddk113_out_rgxgethwperfbvncfeatureflags, sBVNC) =
 _Static_assert(sizeof(((struct ddk113_out_rgxgethwperfbvncfeatureflags *)0)->sBVNC) == sizeof(((PVRSRV_BRIDGE_OUT_RGXGETHWPERFBVNCFEATUREFLAGS *)0)->sBVNC), "width ddk113_out_rgxgethwperfbvncfeatureflags.sBVNC");
 _Static_assert(offsetof(struct ddk113_out_rgxgethwperfbvncfeatureflags, eError) == offsetof(PVRSRV_BRIDGE_OUT_RGXGETHWPERFBVNCFEATUREFLAGS, eError), "offset ddk113_out_rgxgethwperfbvncfeatureflags.eError");
 _Static_assert(sizeof(((struct ddk113_out_rgxgethwperfbvncfeatureflags *)0)->eError) == sizeof(((PVRSRV_BRIDGE_OUT_RGXGETHWPERFBVNCFEATUREFLAGS *)0)->eError), "width ddk113_out_rgxgethwperfbvncfeatureflags.eError");
+/* ---- rgxkicksync ---- */
+#include "common_rgxkicksync_bridge.h"
+_Static_assert(DDK113_BRIDGE_RGXKICKSYNC_RGXCREATEKICKSYNCCONTEXT == (uint32_t)(PVRSRV_BRIDGE_RGXKICKSYNC_RGXCREATEKICKSYNCCONTEXT), "id rgxkicksync.RGXCREATEKICKSYNCCONTEXT");
+_Static_assert(DDK113_BRIDGE_RGXKICKSYNC_RGXDESTROYKICKSYNCCONTEXT == (uint32_t)(PVRSRV_BRIDGE_RGXKICKSYNC_RGXDESTROYKICKSYNCCONTEXT), "id rgxkicksync.RGXDESTROYKICKSYNCCONTEXT");
+_Static_assert(DDK113_BRIDGE_RGXKICKSYNC_RGXKICKSYNC2 == (uint32_t)(PVRSRV_BRIDGE_RGXKICKSYNC_RGXKICKSYNC2), "id rgxkicksync.RGXKICKSYNC2");
+_Static_assert(DDK113_BRIDGE_RGXKICKSYNC_RGXSETKICKSYNCCONTEXTPROPERTY == (uint32_t)(PVRSRV_BRIDGE_RGXKICKSYNC_RGXSETKICKSYNCCONTEXTPROPERTY), "id rgxkicksync.RGXSETKICKSYNCCONTEXTPROPERTY");
+_Static_assert(sizeof(struct ddk113_in_rgxcreatekicksynccontext) == sizeof(PVRSRV_BRIDGE_IN_RGXCREATEKICKSYNCCONTEXT), "size ddk113_in_rgxcreatekicksynccontext");
+_Static_assert(offsetof(struct ddk113_in_rgxcreatekicksynccontext, hPrivData) == offsetof(PVRSRV_BRIDGE_IN_RGXCREATEKICKSYNCCONTEXT, hPrivData), "offset ddk113_in_rgxcreatekicksynccontext.hPrivData");
+_Static_assert(sizeof(((struct ddk113_in_rgxcreatekicksynccontext *)0)->hPrivData) == sizeof(((PVRSRV_BRIDGE_IN_RGXCREATEKICKSYNCCONTEXT *)0)->hPrivData), "width ddk113_in_rgxcreatekicksynccontext.hPrivData");
+_Static_assert(offsetof(struct ddk113_in_rgxcreatekicksynccontext, ui32PackedCCBSizeU88) == offsetof(PVRSRV_BRIDGE_IN_RGXCREATEKICKSYNCCONTEXT, ui32PackedCCBSizeU88), "offset ddk113_in_rgxcreatekicksynccontext.ui32PackedCCBSizeU88");
+_Static_assert(sizeof(((struct ddk113_in_rgxcreatekicksynccontext *)0)->ui32PackedCCBSizeU88) == sizeof(((PVRSRV_BRIDGE_IN_RGXCREATEKICKSYNCCONTEXT *)0)->ui32PackedCCBSizeU88), "width ddk113_in_rgxcreatekicksynccontext.ui32PackedCCBSizeU88");
+_Static_assert(offsetof(struct ddk113_in_rgxcreatekicksynccontext, ui32ContextFlags) == offsetof(PVRSRV_BRIDGE_IN_RGXCREATEKICKSYNCCONTEXT, ui32ContextFlags), "offset ddk113_in_rgxcreatekicksynccontext.ui32ContextFlags");
+_Static_assert(sizeof(((struct ddk113_in_rgxcreatekicksynccontext *)0)->ui32ContextFlags) == sizeof(((PVRSRV_BRIDGE_IN_RGXCREATEKICKSYNCCONTEXT *)0)->ui32ContextFlags), "width ddk113_in_rgxcreatekicksynccontext.ui32ContextFlags");
+_Static_assert(sizeof(struct ddk113_in_rgxdestroykicksynccontext) == sizeof(PVRSRV_BRIDGE_IN_RGXDESTROYKICKSYNCCONTEXT), "size ddk113_in_rgxdestroykicksynccontext");
+_Static_assert(offsetof(struct ddk113_in_rgxdestroykicksynccontext, hKickSyncContext) == offsetof(PVRSRV_BRIDGE_IN_RGXDESTROYKICKSYNCCONTEXT, hKickSyncContext), "offset ddk113_in_rgxdestroykicksynccontext.hKickSyncContext");
+_Static_assert(sizeof(((struct ddk113_in_rgxdestroykicksynccontext *)0)->hKickSyncContext) == sizeof(((PVRSRV_BRIDGE_IN_RGXDESTROYKICKSYNCCONTEXT *)0)->hKickSyncContext), "width ddk113_in_rgxdestroykicksynccontext.hKickSyncContext");
+_Static_assert(sizeof(struct ddk113_in_rgxkicksync2) == sizeof(PVRSRV_BRIDGE_IN_RGXKICKSYNC2), "size ddk113_in_rgxkicksync2");
+_Static_assert(offsetof(struct ddk113_in_rgxkicksync2, hKickSyncContext) == offsetof(PVRSRV_BRIDGE_IN_RGXKICKSYNC2, hKickSyncContext), "offset ddk113_in_rgxkicksync2.hKickSyncContext");
+_Static_assert(sizeof(((struct ddk113_in_rgxkicksync2 *)0)->hKickSyncContext) == sizeof(((PVRSRV_BRIDGE_IN_RGXKICKSYNC2 *)0)->hKickSyncContext), "width ddk113_in_rgxkicksync2.hKickSyncContext");
+_Static_assert(offsetof(struct ddk113_in_rgxkicksync2, ui32ClientCacheOpSeqNum) == offsetof(PVRSRV_BRIDGE_IN_RGXKICKSYNC2, ui32ClientCacheOpSeqNum), "offset ddk113_in_rgxkicksync2.ui32ClientCacheOpSeqNum");
+_Static_assert(sizeof(((struct ddk113_in_rgxkicksync2 *)0)->ui32ClientCacheOpSeqNum) == sizeof(((PVRSRV_BRIDGE_IN_RGXKICKSYNC2 *)0)->ui32ClientCacheOpSeqNum), "width ddk113_in_rgxkicksync2.ui32ClientCacheOpSeqNum");
+_Static_assert(offsetof(struct ddk113_in_rgxkicksync2, ui32ClientUpdateCount) == offsetof(PVRSRV_BRIDGE_IN_RGXKICKSYNC2, ui32ClientUpdateCount), "offset ddk113_in_rgxkicksync2.ui32ClientUpdateCount");
+_Static_assert(sizeof(((struct ddk113_in_rgxkicksync2 *)0)->ui32ClientUpdateCount) == sizeof(((PVRSRV_BRIDGE_IN_RGXKICKSYNC2 *)0)->ui32ClientUpdateCount), "width ddk113_in_rgxkicksync2.ui32ClientUpdateCount");
+_Static_assert(offsetof(struct ddk113_in_rgxkicksync2, phUpdateUFODevVarBlock) == offsetof(PVRSRV_BRIDGE_IN_RGXKICKSYNC2, phUpdateUFODevVarBlock), "offset ddk113_in_rgxkicksync2.phUpdateUFODevVarBlock");
+_Static_assert(sizeof(((struct ddk113_in_rgxkicksync2 *)0)->phUpdateUFODevVarBlock) == sizeof(((PVRSRV_BRIDGE_IN_RGXKICKSYNC2 *)0)->phUpdateUFODevVarBlock), "width ddk113_in_rgxkicksync2.phUpdateUFODevVarBlock");
+_Static_assert(offsetof(struct ddk113_in_rgxkicksync2, pui32UpdateDevVarOffset) == offsetof(PVRSRV_BRIDGE_IN_RGXKICKSYNC2, pui32UpdateDevVarOffset), "offset ddk113_in_rgxkicksync2.pui32UpdateDevVarOffset");
+_Static_assert(sizeof(((struct ddk113_in_rgxkicksync2 *)0)->pui32UpdateDevVarOffset) == sizeof(((PVRSRV_BRIDGE_IN_RGXKICKSYNC2 *)0)->pui32UpdateDevVarOffset), "width ddk113_in_rgxkicksync2.pui32UpdateDevVarOffset");
+_Static_assert(offsetof(struct ddk113_in_rgxkicksync2, pui32UpdateValue) == offsetof(PVRSRV_BRIDGE_IN_RGXKICKSYNC2, pui32UpdateValue), "offset ddk113_in_rgxkicksync2.pui32UpdateValue");
+_Static_assert(sizeof(((struct ddk113_in_rgxkicksync2 *)0)->pui32UpdateValue) == sizeof(((PVRSRV_BRIDGE_IN_RGXKICKSYNC2 *)0)->pui32UpdateValue), "width ddk113_in_rgxkicksync2.pui32UpdateValue");
+_Static_assert(offsetof(struct ddk113_in_rgxkicksync2, hCheckFenceFD) == offsetof(PVRSRV_BRIDGE_IN_RGXKICKSYNC2, hCheckFenceFD), "offset ddk113_in_rgxkicksync2.hCheckFenceFD");
+_Static_assert(sizeof(((struct ddk113_in_rgxkicksync2 *)0)->hCheckFenceFD) == sizeof(((PVRSRV_BRIDGE_IN_RGXKICKSYNC2 *)0)->hCheckFenceFD), "width ddk113_in_rgxkicksync2.hCheckFenceFD");
+_Static_assert(offsetof(struct ddk113_in_rgxkicksync2, hTimelineFenceFD) == offsetof(PVRSRV_BRIDGE_IN_RGXKICKSYNC2, hTimelineFenceFD), "offset ddk113_in_rgxkicksync2.hTimelineFenceFD");
+_Static_assert(sizeof(((struct ddk113_in_rgxkicksync2 *)0)->hTimelineFenceFD) == sizeof(((PVRSRV_BRIDGE_IN_RGXKICKSYNC2 *)0)->hTimelineFenceFD), "width ddk113_in_rgxkicksync2.hTimelineFenceFD");
+_Static_assert(offsetof(struct ddk113_in_rgxkicksync2, puiUpdateFenceName) == offsetof(PVRSRV_BRIDGE_IN_RGXKICKSYNC2, puiUpdateFenceName), "offset ddk113_in_rgxkicksync2.puiUpdateFenceName");
+_Static_assert(sizeof(((struct ddk113_in_rgxkicksync2 *)0)->puiUpdateFenceName) == sizeof(((PVRSRV_BRIDGE_IN_RGXKICKSYNC2 *)0)->puiUpdateFenceName), "width ddk113_in_rgxkicksync2.puiUpdateFenceName");
+_Static_assert(offsetof(struct ddk113_in_rgxkicksync2, ui32ExtJobRef) == offsetof(PVRSRV_BRIDGE_IN_RGXKICKSYNC2, ui32ExtJobRef), "offset ddk113_in_rgxkicksync2.ui32ExtJobRef");
+_Static_assert(sizeof(((struct ddk113_in_rgxkicksync2 *)0)->ui32ExtJobRef) == sizeof(((PVRSRV_BRIDGE_IN_RGXKICKSYNC2 *)0)->ui32ExtJobRef), "width ddk113_in_rgxkicksync2.ui32ExtJobRef");
+_Static_assert(sizeof(struct ddk113_in_rgxsetkicksynccontextproperty) == sizeof(PVRSRV_BRIDGE_IN_RGXSETKICKSYNCCONTEXTPROPERTY), "size ddk113_in_rgxsetkicksynccontextproperty");
+_Static_assert(offsetof(struct ddk113_in_rgxsetkicksynccontextproperty, hKickSyncContext) == offsetof(PVRSRV_BRIDGE_IN_RGXSETKICKSYNCCONTEXTPROPERTY, hKickSyncContext), "offset ddk113_in_rgxsetkicksynccontextproperty.hKickSyncContext");
+_Static_assert(sizeof(((struct ddk113_in_rgxsetkicksynccontextproperty *)0)->hKickSyncContext) == sizeof(((PVRSRV_BRIDGE_IN_RGXSETKICKSYNCCONTEXTPROPERTY *)0)->hKickSyncContext), "width ddk113_in_rgxsetkicksynccontextproperty.hKickSyncContext");
+_Static_assert(offsetof(struct ddk113_in_rgxsetkicksynccontextproperty, ui32Property) == offsetof(PVRSRV_BRIDGE_IN_RGXSETKICKSYNCCONTEXTPROPERTY, ui32Property), "offset ddk113_in_rgxsetkicksynccontextproperty.ui32Property");
+_Static_assert(sizeof(((struct ddk113_in_rgxsetkicksynccontextproperty *)0)->ui32Property) == sizeof(((PVRSRV_BRIDGE_IN_RGXSETKICKSYNCCONTEXTPROPERTY *)0)->ui32Property), "width ddk113_in_rgxsetkicksynccontextproperty.ui32Property");
+_Static_assert(offsetof(struct ddk113_in_rgxsetkicksynccontextproperty, ui64Input) == offsetof(PVRSRV_BRIDGE_IN_RGXSETKICKSYNCCONTEXTPROPERTY, ui64Input), "offset ddk113_in_rgxsetkicksynccontextproperty.ui64Input");
+_Static_assert(sizeof(((struct ddk113_in_rgxsetkicksynccontextproperty *)0)->ui64Input) == sizeof(((PVRSRV_BRIDGE_IN_RGXSETKICKSYNCCONTEXTPROPERTY *)0)->ui64Input), "width ddk113_in_rgxsetkicksynccontextproperty.ui64Input");
+_Static_assert(sizeof(struct ddk113_out_rgxcreatekicksynccontext) == sizeof(PVRSRV_BRIDGE_OUT_RGXCREATEKICKSYNCCONTEXT), "size ddk113_out_rgxcreatekicksynccontext");
+_Static_assert(offsetof(struct ddk113_out_rgxcreatekicksynccontext, hKickSyncContext) == offsetof(PVRSRV_BRIDGE_OUT_RGXCREATEKICKSYNCCONTEXT, hKickSyncContext), "offset ddk113_out_rgxcreatekicksynccontext.hKickSyncContext");
+_Static_assert(sizeof(((struct ddk113_out_rgxcreatekicksynccontext *)0)->hKickSyncContext) == sizeof(((PVRSRV_BRIDGE_OUT_RGXCREATEKICKSYNCCONTEXT *)0)->hKickSyncContext), "width ddk113_out_rgxcreatekicksynccontext.hKickSyncContext");
+_Static_assert(offsetof(struct ddk113_out_rgxcreatekicksynccontext, eError) == offsetof(PVRSRV_BRIDGE_OUT_RGXCREATEKICKSYNCCONTEXT, eError), "offset ddk113_out_rgxcreatekicksynccontext.eError");
+_Static_assert(sizeof(((struct ddk113_out_rgxcreatekicksynccontext *)0)->eError) == sizeof(((PVRSRV_BRIDGE_OUT_RGXCREATEKICKSYNCCONTEXT *)0)->eError), "width ddk113_out_rgxcreatekicksynccontext.eError");
+_Static_assert(sizeof(struct ddk113_out_rgxdestroykicksynccontext) == sizeof(PVRSRV_BRIDGE_OUT_RGXDESTROYKICKSYNCCONTEXT), "size ddk113_out_rgxdestroykicksynccontext");
+_Static_assert(offsetof(struct ddk113_out_rgxdestroykicksynccontext, eError) == offsetof(PVRSRV_BRIDGE_OUT_RGXDESTROYKICKSYNCCONTEXT, eError), "offset ddk113_out_rgxdestroykicksynccontext.eError");
+_Static_assert(sizeof(((struct ddk113_out_rgxdestroykicksynccontext *)0)->eError) == sizeof(((PVRSRV_BRIDGE_OUT_RGXDESTROYKICKSYNCCONTEXT *)0)->eError), "width ddk113_out_rgxdestroykicksynccontext.eError");
+_Static_assert(sizeof(struct ddk113_out_rgxkicksync2) == sizeof(PVRSRV_BRIDGE_OUT_RGXKICKSYNC2), "size ddk113_out_rgxkicksync2");
+_Static_assert(offsetof(struct ddk113_out_rgxkicksync2, hUpdateFenceFD) == offsetof(PVRSRV_BRIDGE_OUT_RGXKICKSYNC2, hUpdateFenceFD), "offset ddk113_out_rgxkicksync2.hUpdateFenceFD");
+_Static_assert(sizeof(((struct ddk113_out_rgxkicksync2 *)0)->hUpdateFenceFD) == sizeof(((PVRSRV_BRIDGE_OUT_RGXKICKSYNC2 *)0)->hUpdateFenceFD), "width ddk113_out_rgxkicksync2.hUpdateFenceFD");
+_Static_assert(offsetof(struct ddk113_out_rgxkicksync2, eError) == offsetof(PVRSRV_BRIDGE_OUT_RGXKICKSYNC2, eError), "offset ddk113_out_rgxkicksync2.eError");
+_Static_assert(sizeof(((struct ddk113_out_rgxkicksync2 *)0)->eError) == sizeof(((PVRSRV_BRIDGE_OUT_RGXKICKSYNC2 *)0)->eError), "width ddk113_out_rgxkicksync2.eError");
+_Static_assert(sizeof(struct ddk113_out_rgxsetkicksynccontextproperty) == sizeof(PVRSRV_BRIDGE_OUT_RGXSETKICKSYNCCONTEXTPROPERTY), "size ddk113_out_rgxsetkicksynccontextproperty");
+_Static_assert(offsetof(struct ddk113_out_rgxsetkicksynccontextproperty, ui64Output) == offsetof(PVRSRV_BRIDGE_OUT_RGXSETKICKSYNCCONTEXTPROPERTY, ui64Output), "offset ddk113_out_rgxsetkicksynccontextproperty.ui64Output");
+_Static_assert(sizeof(((struct ddk113_out_rgxsetkicksynccontextproperty *)0)->ui64Output) == sizeof(((PVRSRV_BRIDGE_OUT_RGXSETKICKSYNCCONTEXTPROPERTY *)0)->ui64Output), "width ddk113_out_rgxsetkicksynccontextproperty.ui64Output");
+_Static_assert(offsetof(struct ddk113_out_rgxsetkicksynccontextproperty, eError) == offsetof(PVRSRV_BRIDGE_OUT_RGXSETKICKSYNCCONTEXTPROPERTY, eError), "offset ddk113_out_rgxsetkicksynccontextproperty.eError");
+_Static_assert(sizeof(((struct ddk113_out_rgxsetkicksynccontextproperty *)0)->eError) == sizeof(((PVRSRV_BRIDGE_OUT_RGXSETKICKSYNCCONTEXTPROPERTY *)0)->eError), "width ddk113_out_rgxsetkicksynccontextproperty.eError");
 /* ---- rgxtq2 ---- */
 #include "common_rgxtq2_bridge.h"
 _Static_assert(DDK113_BRIDGE_RGXTQ2_RGXTDMCREATETRANSFERCONTEXT == (uint32_t)(PVRSRV_BRIDGE_RGXTQ2_RGXTDMCREATETRANSFERCONTEXT), "id rgxtq2.RGXTDMCREATETRANSFERCONTEXT");

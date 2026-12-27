@@ -16,6 +16,7 @@
 #include "pco.h"
 #include "pco_internal.h"
 #include "pvr_limits.h"
+#include "util/format/u_format.h"
 
 #include <stdio.h>
 
@@ -288,9 +289,67 @@ static void gather_fs_data(nir_shader *nir, pco_data *data)
 
    data->fs.uses.fbfetch = nir->info.fs.uses_fbfetch_output;
    data->fs.uses.fbfetch |= data->fs.meta_present.color_write_enable;
+   data->fs.uses.fbfetch |= data->fs.uses.keeps_dst;
 
    data->fs.uses.sample_shading |= nir->info.fs.uses_sample_shading;
    data->fs.uses.sample_shading |= data->fs.uses.sample_locations;
+}
+
+/**
+ * \brief Checks for color attachments that the shader leaves as they are.
+ *
+ * That happens when it has no output for them or when the color write mask is
+ * zero. There is no framebuffer fetch then, but the object can't be treated as
+ * opaque either: the hardware would drop everything that is behind it.
+ *
+ * \param[in] nir NIR shader, before blending is lowered.
+ * \param[in] fs Fragment shader data.
+ * \return True if an attachment is not written.
+ */
+static bool fs_keeps_dst(nir_shader *nir, const pco_fs_data *fs)
+{
+   uint32_t stored = 0;
+
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            gl_frag_result location;
+
+            if (intr->intrinsic == nir_intrinsic_store_output) {
+               location = nir_intrinsic_io_semantics(intr).location;
+            } else if (intr->intrinsic == nir_intrinsic_store_deref) {
+               nir_variable *var = nir_intrinsic_get_var(intr, 0);
+               if (!var || var->data.mode != nir_var_shader_out)
+                  continue;
+               location = var->data.location;
+            } else {
+               continue;
+            }
+
+            if (location >= FRAG_RESULT_DATA0 && location <= FRAG_RESULT_DATA7)
+               stored |= BITFIELD_BIT(location - FRAG_RESULT_DATA0);
+         }
+      }
+   }
+
+   for (unsigned u = 0; u < 8; ++u) {
+      enum pipe_format format = fs->output_formats[FRAG_RESULT_DATA0 + u];
+
+      if (format == PIPE_FORMAT_NONE ||
+          fs->z_replicate == FRAG_RESULT_DATA0 + u)
+         continue;
+
+      if (!(stored & BITFIELD_BIT(u)) ||
+          !(fs->blend_opts.rt[u].colormask &
+            util_format_colormask(util_format_description(format))))
+         return true;
+   }
+
+   return false;
 }
 
 static void gather_vs_xfb_data(nir_shader *nir, pco_vs_data *vs_data)
@@ -887,6 +946,154 @@ static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
    return false;
 }
 
+static bool ssbo_robustness_filter(const nir_intrinsic_instr *intr,
+                                   const void *data)
+{
+   return intr->intrinsic != nir_intrinsic_load_ubo &&
+          robustness_filter(intr, data);
+}
+
+/* Uniform buffers are aligned to (at least) this many bytes, and their range is
+ * rounded up to it when checking bounds (robustUniformBufferAccessSizeAlignment
+ * is the same).
+ */
+#define PCO_UBO_ROBUST_WINDOW 64
+
+/**
+ * \brief Returns the size of the naturally aligned window that wholly contains a
+ *        uniform buffer access, or zero if it isn't known to fit in one.
+ */
+static unsigned
+ubo_window(unsigned align_mul, unsigned align_offset, unsigned num_bytes)
+{
+   const unsigned window = MIN2(align_mul, PCO_UBO_ROBUST_WINDOW);
+   return (align_offset % window) + num_bytes <= window ? window : 0;
+}
+
+static bool should_vectorize_robust_ubo_cb(unsigned align_mul,
+                                           unsigned align_offset,
+                                           unsigned bit_size,
+                                           unsigned num_components,
+                                           int64_t hole_size,
+                                           nir_intrinsic_instr *low,
+                                           nir_intrinsic_instr *high,
+                                           void *data)
+{
+   if (low->intrinsic != nir_intrinsic_load_ubo)
+      return false;
+
+   if (bit_size != 32 || hole_size > 0)
+      return false;
+
+   if (!nir_num_components_valid(num_components))
+      return false;
+
+   /* A single bounds check has to be exact for every merged load. */
+   if (!ubo_window(align_mul, align_offset, num_components * 4))
+      return false;
+
+   return robustness_filter(low, data) && robustness_filter(high, data);
+}
+
+/* Descriptors always start at offset zero, make that visible so that the offsets
+ * of buffer loads become constant.
+ */
+static bool
+fold_desc_offset(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *cb_data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_vulkan_descriptor ||
+       intr->def.num_components != 3) {
+      return false;
+   }
+
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *addr = nir_vec3(b,
+                            nir_channel(b, &intr->def, 0),
+                            nir_channel(b, &intr->def, 1),
+                            nir_imm_int(b, 0));
+   nir_def_rewrite_uses_after(&intr->def, addr);
+
+   return true;
+}
+
+/**
+ * \brief Widens uniform buffer loads at constant offsets to aligned vec4s.
+ *
+ * Loads coming from OpenGL are scalar. Merging those directly can get stuck at
+ * vector sizes that NIR can't represent (e.g. 5 + 1), aligned vec4s merge nicely.
+ * Unused components are trimmed later on.
+ */
+static bool
+widen_robust_ubo(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_ubo || intr->def.bit_size != 32 ||
+       intr->def.num_components >= 4 || !nir_src_is_const(intr->src[1]) ||
+       !robustness_filter(intr, cb_data)) {
+      return false;
+   }
+
+   const unsigned offset = nir_src_as_uint(intr->src[1]);
+   const unsigned first = (offset % 16) / 4;
+   const unsigned num_components = intr->def.num_components;
+
+   if (offset % 4 || first + num_components > 4)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *vec = nir_load_ubo(b,
+                               4,
+                               32,
+                               intr->src[0].ssa,
+                               nir_imm_int(b, offset - first * 4),
+                               .access = nir_intrinsic_access(intr),
+                               .align_mul = NIR_ALIGN_MUL_MAX,
+                               .align_offset = offset - first * 4,
+                               .range_base = 0,
+                               .range = ~0);
+   nir_def_replace(
+      &intr->def,
+      nir_channels(b, vec, BITFIELD_RANGE(first, num_components)));
+
+   return true;
+}
+
+static bool
+lower_robust_ubo(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_ubo ||
+       !robustness_filter(intr, cb_data)) {
+      return false;
+   }
+
+   const unsigned num_bytes =
+      intr->def.num_components * intr->def.bit_size / 8;
+   const unsigned align_mul = nir_intrinsic_align_mul(intr);
+   const unsigned align_offset = nir_intrinsic_align_offset(intr);
+   const unsigned window = ubo_window(align_mul, align_offset, num_bytes);
+   nir_def *offset = intr->src[1].ssa;
+
+   /* The first window is always backed, even by null descriptors. */
+   if (window && nir_src_is_const(intr->src[1]) &&
+       nir_src_as_uint(intr->src[1]) < window) {
+      return false;
+   }
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   nir_def *size = nir_get_ubo_size(b, 32, intr->src[0].ssa);
+   nir_def *check = window ? nir_iand_imm(b, offset, ~(uint64_t)(window - 1))
+                           : nir_iadd_imm(b, offset, num_bytes - 1);
+
+   nir_src_rewrite(&intr->src[1],
+                   nir_bcsel(b,
+                             nir_uge(b, check, size),
+                             nir_imm_int(b, 0),
+                             offset));
+   nir_intrinsic_set_align(intr, 4, 0);
+
+   return true;
+}
+
 /**
  * \brief Returns if shared memory should be spilled according to the threshold.
  *
@@ -953,6 +1160,37 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    if (progress)
       NIR_PASS(_, nir, nir_opt_idiv_const, 32);
 
+   if (progress && data->common.robust_buffer_access) {
+      /* Merge uniform buffer loads before adding bounds checks to them. */
+      const nir_load_store_vectorize_options vectorize_opts = {
+         .modes = nir_var_mem_ubo,
+         .robust_modes = nir_var_mem_ubo,
+         .callback = should_vectorize_robust_ubo_cb,
+         .cb_data = &data->common,
+      };
+
+      NIR_PASS(_,
+               nir,
+               nir_shader_intrinsics_pass,
+               fold_desc_offset,
+               nir_metadata_control_flow,
+               NULL);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_,
+               nir,
+               nir_shader_intrinsics_pass,
+               widen_robust_ubo,
+               nir_metadata_control_flow,
+               &data->common);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_cse);
+      NIR_PASS(_, nir, nir_opt_dce);
+      NIR_PASS(_, nir, nir_opt_load_store_vectorize, &vectorize_opts);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
+
    NIR_PASS(_,
             nir,
             nir_lower_explicit_io,
@@ -988,8 +1226,14 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    if (data->common.robust_buffer_access) {
       NIR_PASS(_,
                nir,
+               nir_shader_intrinsics_pass,
+               lower_robust_ubo,
+               nir_metadata_control_flow,
+               &data->common);
+      NIR_PASS(_,
+               nir,
                nir_lower_robust_access,
-               robustness_filter,
+               ssbo_robustness_filter,
                &data->common);
    }
 
@@ -1002,10 +1246,14 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    }
 
    if (data->common.null_descriptor) {
-      NIR_PASS(_,
-               nir,
-               pco_nir_lower_null_descriptors,
-               pco_nir_lower_null_descriptor_all);
+      pco_nir_lower_null_descriptor_options options =
+         pco_nir_lower_null_descriptor_all;
+
+      /* The driver points null uniform buffers at a page of zeroes. */
+      if (data->common.robust_buffer_access)
+         options &= ~pco_nir_lower_null_descriptor_ubo;
+
+      NIR_PASS(_, nir, pco_nir_lower_null_descriptors, options);
    }
 
    NIR_PASS(_, nir, pco_nir_lower_vk, data);
@@ -1055,8 +1303,11 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    NIR_PASS(_, nir, pco_nir_lower_tex, data, ctx);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-      if (!internal)
+      if (!internal && !data->fs.trivial_ms)
          NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage);
+
+      if (!internal)
+         data->fs.uses.keeps_dst = fs_keeps_dst(nir, &data->fs);
 
       NIR_PASS(_, nir, nir_lower_blend, &data->fs.blend_opts);
 
@@ -1067,7 +1318,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_opt_peephole_select, &peep_opts);
       NIR_PASS(_, nir, pco_nir_lower_interpolation, &data->fs);
       if (!internal)
-         NIR_PASS(_, nir, pco_nir_lower_sample_mask_out);
+         NIR_PASS(_, nir, pco_nir_lower_sample_mask_out, data->fs.trivial_ms);
       NIR_PASS(_, nir, pco_nir_pfo, &data->fs);
       NIR_PASS(_, nir, nir_lower_is_helper_invocation);
       NIR_PASS(_, nir, pco_nir_lower_fs_intrinsics);

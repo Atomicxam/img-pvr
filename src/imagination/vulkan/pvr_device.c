@@ -170,20 +170,12 @@ void pvr_rstate_entry_remove(struct pvr_device *device,
    simple_mtx_lock(&device->rs_mtx);
    assert(rstate);
 
-   list_for_each_entry_safe (struct pvr_render_state,
-                             entry,
-                             &device->render_states,
-                             link) {
-      if (entry != rstate)
-         continue;
-
-      pvr_render_state_cleanup(device, &device->vk.alloc, rstate);
-      list_del(&entry->link);
-
-      vk_free(&device->vk.alloc, entry);
-   }
-
+   list_del(&((struct pvr_render_state *)rstate)->link);
    simple_mtx_unlock(&device->rs_mtx);
+
+   /* The render state is only reachable from its owner now. */
+   pvr_render_state_cleanup(device, &device->vk.alloc, rstate);
+   vk_free(&device->vk.alloc, (void *)rstate);
 }
 
 VkResult pvr_AllocateMemory(VkDevice _device,
@@ -577,10 +569,32 @@ VkResult pvr_BindBufferMemory2(VkDevice _device,
       VK_FROM_HANDLE(pvr_device_memory, mem, pBindInfos[i].memory);
       VK_FROM_HANDLE(pvr_buffer, buffer, pBindInfos[i].buffer);
 
+      /* Map the padding advertised by GetBufferMemoryRequirements2() too, and
+       * round up to a power of two when the memory object allows it: GTK up to
+       * 4.24.2 takes the size its buddy allocator returned as the size of the
+       * buffer and writes (and has the GPU read) past VkBuffer::size. It works
+       * on hardware that maps whole memory objects, so do the same here
+       * instead of letting those reads land on whatever VMA comes next.
+       */
+      const VkDeviceSize padded_size =
+         buffer->vk.size + PVR_BUFFER_MEMORY_PADDING_SIZE;
+      const VkDeviceSize rounded_size =
+         util_next_power_of_two64(padded_size);
+      const VkDeviceSize mem_left =
+         mem->bo->size > pBindInfos[i].memoryOffset
+            ? mem->bo->size - pBindInfos[i].memoryOffset
+            : 0;
+      VkDeviceSize map_size = buffer->vk.size;
+
+      if (rounded_size <= mem_left)
+         map_size = rounded_size;
+      else if (padded_size <= mem_left)
+         map_size = padded_size;
+
       VkResult result = pvr_bind_memory(device,
                                         mem,
                                         pBindInfos[i].memoryOffset,
-                                        buffer->vk.size,
+                                        map_size,
                                         buffer->alignment,
                                         &buffer->vma,
                                         &buffer->dev_addr);
@@ -946,6 +960,121 @@ void pvr_render_targets_fini(struct pvr_render_target *render_targets,
       pvr_render_targets_datasets_destroy(&render_targets[i]);
       pthread_mutex_destroy(&render_targets[i].mutex);
    }
+}
+
+/* Destroys the least recently used idle entries until max_idle are left. Returns whether it
+ * destroyed any.
+ */
+static bool pvr_rt_cache_trim_locked(struct pvr_device *device,
+                                     uint32_t max_idle)
+{
+   bool trimmed = false;
+
+   simple_mtx_assert_locked(&device->rt_cache_mtx);
+
+   list_for_each_entry_safe_rev (struct pvr_rt_cache_entry,
+                                 entry,
+                                 &device->rt_cache,
+                                 link) {
+      if (device->rt_cache_idle <= max_idle)
+         break;
+
+      if (entry->users)
+         continue;
+
+      list_del(&entry->link);
+      device->rt_cache_idle--;
+      pvr_render_targets_fini(&entry->render_target, 1);
+      vk_free(&device->vk.alloc, entry);
+      trimmed = true;
+   }
+
+   return trimmed;
+}
+
+bool pvr_rt_cache_trim(struct pvr_device *device, uint32_t max_idle)
+{
+   bool trimmed;
+
+   simple_mtx_lock(&device->rt_cache_mtx);
+   trimmed = pvr_rt_cache_trim_locked(device, max_idle);
+   simple_mtx_unlock(&device->rt_cache_mtx);
+
+   return trimmed;
+}
+
+/* The device's render target for a dynamic render of this size, with a reference for the caller.
+ * Its datasets may not be created yet. NULL when out of host memory.
+ */
+struct pvr_rt_cache_entry *pvr_rt_cache_get(struct pvr_device *device,
+                                            uint32_t width,
+                                            uint32_t height,
+                                            uint32_t layers,
+                                            uint32_t sample_count)
+{
+   struct pvr_rt_cache_entry *found = NULL;
+
+   simple_mtx_lock(&device->rt_cache_mtx);
+
+   list_for_each_entry (struct pvr_rt_cache_entry,
+                        entry,
+                        &device->rt_cache,
+                        link) {
+      if (entry->width == width && entry->height == height &&
+          entry->layers == layers && entry->sample_count == sample_count) {
+         found = entry;
+         break;
+      }
+   }
+
+   if (found) {
+      list_del(&found->link);
+      if (!found->users)
+         device->rt_cache_idle--;
+   } else {
+      found = vk_zalloc(&device->vk.alloc,
+                        sizeof(*found),
+                        8,
+                        VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      if (!found)
+         goto out;
+
+      if (pthread_mutex_init(&found->render_target.mutex, NULL)) {
+         vk_free(&device->vk.alloc, found);
+         found = NULL;
+         goto out;
+      }
+
+      found->width = width;
+      found->height = height;
+      found->layers = layers;
+      found->sample_count = sample_count;
+   }
+
+   found->users++;
+   list_add(&found->link, &device->rt_cache);
+
+out:
+   simple_mtx_unlock(&device->rt_cache_mtx);
+
+   return found;
+}
+
+void pvr_rt_cache_put(struct pvr_device *device,
+                      struct pvr_rt_cache_entry *entry)
+{
+   if (!entry)
+      return;
+
+   simple_mtx_lock(&device->rt_cache_mtx);
+
+   assert(entry->users);
+   if (--entry->users == 0) {
+      device->rt_cache_idle++;
+      pvr_rt_cache_trim_locked(device, PVR_RT_CACHE_MAX_IDLE);
+   }
+
+   simple_mtx_unlock(&device->rt_cache_mtx);
 }
 
 void pvr_render_state_cleanup(struct pvr_device *device,

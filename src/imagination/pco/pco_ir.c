@@ -35,6 +35,9 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
       PCO_PASS(progress, shader, pco_dce);
    } while (progress);
 
+   PCO_PASS(_, shader, pco_opt_fold_sat);
+   PCO_PASS(_, shader, pco_opt_dedup_imms);
+
    PCO_PASS(_, shader, pco_bool);
    PCO_PASS(_, shader, pco_cf);
 

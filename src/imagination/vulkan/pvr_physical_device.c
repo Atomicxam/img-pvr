@@ -37,6 +37,7 @@
 #include "pvr_instance.h"
 #include "pvr_macros.h"
 #include "pvr_winsys.h"
+#include "pvr_usc.h"
 #include "pvr_wsi.h"
 
 #define VK_VENDOR_ID_IMAGINATION 0x1010
@@ -91,6 +92,7 @@ void pvr_physical_device_destroy(struct vk_physical_device *vk_pdevice)
     * before freeing or that the freeing functions accept NULL pointers.
     */
 
+   pvr_usc_cache_destroy(pdevice->usc_cache);
    ralloc_free(pdevice->pco_ctx);
 
    pvr_wsi_finish(pdevice);
@@ -198,7 +200,11 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_workgroup_memory_explicit_layout = true,
       .KHR_zero_initialize_workgroup_memory = true,
       .EXT_border_color_swizzle = true,
-      .EXT_color_write_enable = true,
+      /* Not advertised: it is optional, and every fragment shader built with
+       * dynamic color write enables has to read the framebuffer, which also
+       * turns opaque geometry into blended geometry.
+       */
+      .EXT_color_write_enable = false,
       .EXT_custom_border_color = true,
       .EXT_debug_marker = true,
       .EXT_depth_clamp_zero_one = true,
@@ -423,7 +429,7 @@ static void pvr_physical_device_get_supported_features(
       .uniformBufferStandardLayout = true,
 
       /* VK_EXT_color_write_enable */
-      .colorWriteEnable = true,
+      .colorWriteEnable = false,
 
       /* Vulkan 1.3 / VK_EXT_extended_dynamic_state */
       .extendedDynamicState = true,
@@ -915,7 +921,8 @@ static bool pvr_physical_device_get_properties(
 
       /* Vulkan 1.1 / VK_KHR_robustness2 */
       .robustStorageBufferAccessSizeAlignment = PVR_STORAGE_BUFFER_OFFSET_ALIGNMENT,
-      .robustUniformBufferAccessSizeAlignment = PVR_STORAGE_BUFFER_OFFSET_ALIGNMENT,
+      .robustUniformBufferAccessSizeAlignment =
+         PVR_UNIFORM_BUFFER_OFFSET_ALIGNMENT,
 
       /* Vulkan 1.2 / VK_KHR_shader_float_controls */
       .denormBehaviorIndependence =
@@ -1329,6 +1336,12 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
                         pco_usclib_0_nir,
                         sizeof(pco_usclib_0_nir));
 
+   pdevice->usc_cache = pvr_usc_cache_create(pdevice->pco_ctx);
+   if (!pdevice->usc_cache) {
+      result = vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto err_free_pco_ctx;
+   }
+
    result = pvr_wsi_init(pdevice);
    if (result != VK_SUCCESS) {
       vk_error(instance, result);
@@ -1338,6 +1351,7 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
    return VK_SUCCESS;
 
 err_free_pco_ctx:
+   pvr_usc_cache_destroy(pdevice->usc_cache);
    ralloc_free(pdevice->pco_ctx);
 
 err_free_pipeline_cache:

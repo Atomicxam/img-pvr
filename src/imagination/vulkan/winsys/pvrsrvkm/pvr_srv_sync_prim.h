@@ -31,12 +31,17 @@
 
 struct pvr_srv_winsys;
 
+/* A block holds 1024 sync prims and each RT dataset takes two of them. */
+#define PVR_SRV_SYNC_PRIM_MAX_BLOCKS 8U
+
 struct pvr_srv_sync_prim_ctx {
    /* Sync block used for allocating sync primitives. */
    void *block_handle;
    uint32_t block_fw_addr;
 
-   struct util_idalloc_mt allocator;
+   /* Protected by pvr_srv_winsys::sync_prim_mtx. */
+   struct util_idalloc allocator;
+   uint32_t used_count;
    /* Top limit for how many sync prims can be allocated from the block. */
    uint32_t max_count;
 };

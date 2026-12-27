@@ -720,7 +720,32 @@ static VkResult pvr_init_null_pages(struct pvr_device *device)
    if (result != VK_SUCCESS)
       goto err_free_zero_buffer;
 
+   const struct pvr_texture_state_info tex_info = {
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .mem_layout = PVR_MEMLAYOUT_LINEAR,
+      .type = VK_IMAGE_VIEW_TYPE_2D,
+      .tex_state_type = PVR_TEXTURE_STATE_SAMPLE,
+      .aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .extent = { .width = 1, .height = 1, .depth = 1 },
+      .mip_levels = 1,
+      .sample_count = 1,
+      .stride = 1,
+      .swizzle = { PIPE_SWIZZLE_0,
+                   PIPE_SWIZZLE_0,
+                   PIPE_SWIZZLE_0,
+                   PIPE_SWIZZLE_0 },
+      .addr = device->null_state.zero_bo->vma->dev_addr,
+   };
+
+   result =
+      pvr_arch_pack_tex_state(device, &tex_info, &device->null_state.image);
+   if (result != VK_SUCCESS)
+      goto err_free_null_buffer;
+
    return VK_SUCCESS;
+
+err_free_null_buffer:
+   pvr_bo_free(device, device->null_state.null_bo);
 
 err_free_zero_buffer:
    pvr_bo_free(device, device->null_state.zero_bo);
@@ -734,9 +759,22 @@ static void pvr_finish_null_pages(struct pvr_device *device)
    pvr_bo_free(device, device->null_state.zero_bo);
 }
 
+/* Bring-up aid for DDK 1.13, where RGXCreateHWRTDataSet is not ported yet:
+ * without the dummy render target the device can still run compute.  Any
+ * render that needs it is unsupported in this mode. */
+static bool pvr_device_compute_only(void)
+{
+   const char *env = getenv("PVR_T220_COMPUTE_ONLY");
+
+   return env && env[0] == '1';
+}
+
 static VkResult pvr_device_dummy_rt_init(struct pvr_device *device)
 {
    VkResult result;
+
+   if (pvr_device_compute_only())
+      return VK_SUCCESS;
 
    result = pvr_arch_render_target_dataset_create(device,
                                                   1, /* width */
@@ -765,6 +803,9 @@ err_render_target_dataset_destroy:
 
 static void pvr_device_dummy_rt_finish(struct pvr_device *device)
 {
+   if (!device->dummy_rt.rt_dataset)
+      return;
+
    pvr_bo_suballoc_free(device->dummy_rt.ppp_state_bo);
    pvr_render_target_dataset_destroy(device->dummy_rt.rt_dataset);
 }
@@ -837,6 +878,9 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    result = pvr_bo_store_create(device);
    if (result != VK_SUCCESS)
       goto err_vk_device_finish;
+
+   simple_mtx_init(&device->csb_bo_mtx, mtx_plain);
+   list_inithead(&device->csb_bos);
 
    pvr_bo_suballocator_init(&device->suballoc_general,
                             device->heaps.general_heap,
@@ -953,6 +997,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    simple_mtx_init(&device->rs_mtx, mtx_plain);
    list_inithead(&device->render_states);
    simple_mtx_init(&device->rt_cache_mtx, mtx_plain);
+   list_inithead(&device->rt_cache);
 
    *pDevice = pvr_device_to_handle(device);
 
@@ -1011,6 +1056,7 @@ err_dec_device_count:
    pvr_bo_suballocator_fini(&device->suballoc_pds);
    pvr_bo_suballocator_fini(&device->suballoc_general);
 
+   pvr_csb_bo_cache_finish(device);
    pvr_bo_store_destroy(device);
 
 err_vk_device_finish:
@@ -1048,10 +1094,8 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    simple_mtx_unlock(&device->rs_mtx);
    simple_mtx_destroy(&device->rs_mtx);
 
-   for (uint32_t i = 0; i < PVR_RT_CACHE_SIZE && device->rt_cache[i]; i++) {
-      pvr_render_targets_fini(&device->rt_cache[i]->render_target, 1);
-      vk_free(&device->vk.alloc, device->rt_cache[i]);
-   }
+   pvr_rt_cache_trim(device, 0);
+   assert(list_is_empty(&device->rt_cache));
    simple_mtx_destroy(&device->rt_cache_mtx);
 
    pvr_device_dummy_rt_finish(device);
@@ -1079,6 +1123,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_bo_suballocator_fini(&device->suballoc_transfer);
    pvr_bo_suballocator_fini(&device->suballoc_pds);
    pvr_bo_suballocator_fini(&device->suballoc_general);
+   pvr_csb_bo_cache_finish(device);
    pvr_bo_store_destroy(device);
    pvr_winsys_destroy(device->ws);
    p_atomic_dec(&device->instance->active_device_count);

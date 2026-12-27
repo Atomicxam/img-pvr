@@ -26,7 +26,13 @@
 #include "pvr_pass.h"
 #include "pvr_sampler.h"
 #include "pvr_usc.h"
+
+#include <stdio.h>
+#include "util/u_debug.h"
+#include "util/hash_table.h"
 #include "util/macros.h"
+#include "util/ralloc.h"
+#include "util/simple_mtx.h"
 
 #define PVR_MAX_SAMPLE_COUNT 8
 
@@ -1498,4 +1504,339 @@ pco_shader *pvr_uscgen_spm_load(pco_ctx *ctx, struct pvr_spm_load_props *props)
    nir_jump(&b, nir_jump_return);
 
    return build_shader(ctx, b.shader, &data);
+}
+
+/* EOT shaders embed render target addresses, so the set is not bounded by the
+ * state an application uses. Start over when it gets this big.
+ */
+#define PVR_USC_CACHE_MAX_EOT 256U
+
+struct pvr_usc_cache {
+   pco_ctx *ctx;
+   simple_mtx_t mtx;
+   struct hash_table *eot;
+   struct hash_table *loadop;
+};
+
+struct pvr_usc_eot_key {
+   uint32_t emit_count;
+   uint32_t msaa_samples;
+   uint32_t num_output_regs;
+   uint32_t pad;
+   uint64_t tile_buffer_addrs[PVR_MAX_COLOR_ATTACHMENTS];
+   uint32_t state_words[PVR_MAX_COLOR_ATTACHMENTS *
+                        ROGUE_NUM_PBESTATE_STATE_WORDS];
+};
+
+struct pvr_usc_loadop_key {
+   uint16_t rt_clear_mask;
+   uint16_t rt_load_mask;
+   uint16_t rt_2d_view_3d_mask;
+   uint16_t unresolved_msaa_mask;
+   int32_t depth_clear_to_reg;
+   uint32_t num_render_targets;
+   struct {
+      uint32_t format;
+      uint32_t type;
+      uint32_t intermediate_size;
+      uint32_t location;
+      uint32_t offset;
+   } rt[PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS];
+};
+
+struct pvr_usc_loadop_entry {
+   struct pvr_usc_loadop_key key;
+   pco_shader *shader;
+   uint32_t const_shareds_count;
+   uint32_t shareds_count;
+   uint32_t num_tile_buffers;
+};
+
+struct pvr_usc_eot_entry {
+   struct pvr_usc_eot_key key;
+   struct pvr_usc_binary *binary;
+
+   /* Templates only: byte offset of each state word in the binary. */
+   bool patchable;
+   uint32_t patch_offsets[PVR_MAX_COLOR_ATTACHMENTS *
+                          ROGUE_NUM_PBESTATE_STATE_WORDS];
+};
+
+#define PVR_USC_KEY_FUNCS(name)                                        \
+   static uint32_t name##_hash(const void *key)                        \
+   {                                                                   \
+      return _mesa_hash_data(key, sizeof(struct name));                \
+   }                                                                   \
+   static bool name##_equal(const void *a, const void *b)              \
+   {                                                                   \
+      return !memcmp(a, b, sizeof(struct name));                       \
+   }
+
+PVR_USC_KEY_FUNCS(pvr_usc_eot_key)
+PVR_USC_KEY_FUNCS(pvr_usc_loadop_key)
+
+struct pvr_usc_cache *pvr_usc_cache_create(pco_ctx *ctx)
+{
+   struct pvr_usc_cache *cache = rzalloc(NULL, struct pvr_usc_cache);
+   if (!cache)
+      return NULL;
+
+   cache->ctx = ctx;
+   simple_mtx_init(&cache->mtx, mtx_plain);
+   cache->eot = _mesa_hash_table_create(cache,
+                                        pvr_usc_eot_key_hash,
+                                        pvr_usc_eot_key_equal);
+   cache->loadop = _mesa_hash_table_create(cache,
+                                           pvr_usc_loadop_key_hash,
+                                           pvr_usc_loadop_key_equal);
+   if (!cache->eot || !cache->loadop) {
+      pvr_usc_cache_destroy(cache);
+      return NULL;
+   }
+
+   return cache;
+}
+
+void pvr_usc_cache_destroy(struct pvr_usc_cache *cache)
+{
+   if (!cache)
+      return;
+
+   simple_mtx_destroy(&cache->mtx);
+   ralloc_free(cache);
+}
+
+/* Set in pvr_usc_eot_key::emit_count for template entries. */
+#define PVR_USC_EOT_TEMPLATE BITFIELD_BIT(31)
+
+static uint32_t pvr_usc_eot_sentinel(unsigned word)
+{
+   return 0x5a96c3e1u + word * 0x01030507u;
+}
+
+/* Finds where each sentinel ended up in the binary. Every one of them has to
+ * show up exactly once, otherwise the template can't be used.
+ */
+static bool pvr_usc_eot_find_patches(struct pvr_usc_eot_entry *entry,
+                                     unsigned num_words)
+{
+   for (unsigned w = 0; w < num_words; w++) {
+      const uint32_t sentinel = pvr_usc_eot_sentinel(w);
+      unsigned count = 0;
+
+      for (uint32_t o = 0; o + sizeof(sentinel) <= entry->binary->size; o++) {
+         if (!memcmp(&entry->binary->data[o], &sentinel, sizeof(sentinel))) {
+            entry->patch_offsets[w] = o;
+            count++;
+         }
+      }
+
+      if (count != 1)
+         return false;
+   }
+
+   return true;
+}
+
+static struct pvr_usc_eot_entry *
+pvr_usc_cache_lookup_eot_locked(struct pvr_usc_cache *cache,
+                                const struct pvr_usc_eot_key *key,
+                                struct pvr_eot_props *props,
+                                const struct pvr_device_info *dev_info)
+{
+   struct pvr_usc_eot_entry *entry;
+
+   struct hash_entry *he = _mesa_hash_table_search(cache->eot, key);
+   if (he)
+      return he->data;
+
+   if (_mesa_hash_table_num_entries(cache->eot) >= PVR_USC_CACHE_MAX_EOT) {
+      hash_table_foreach (cache->eot, old)
+         ralloc_free(old->data);
+      _mesa_hash_table_clear(cache->eot, NULL);
+   }
+
+   pco_shader *eot = pvr_usc_eot(cache->ctx, props, dev_info);
+   const uint32_t size = pco_shader_binary_size(eot);
+
+   entry = rzalloc(cache, struct pvr_usc_eot_entry);
+   if (entry)
+      entry->binary = ralloc_size(entry, sizeof(*entry->binary) + size);
+   if (!entry || !entry->binary) {
+      ralloc_free(entry);
+      ralloc_free(eot);
+      return NULL;
+   }
+
+   entry->key = *key;
+   entry->binary->size = size;
+   entry->binary->temps = pco_shader_data(eot)->common.temps;
+   memcpy(entry->binary->data, pco_shader_binary_data(eot), size);
+   ralloc_free(eot);
+
+   if (key->emit_count & PVR_USC_EOT_TEMPLATE) {
+      entry->patchable = pvr_usc_eot_find_patches(
+         entry,
+         props->emit_count * ROGUE_NUM_PBESTATE_STATE_WORDS);
+   }
+
+   _mesa_hash_table_insert(cache->eot, &entry->key, entry);
+
+   return entry;
+}
+
+/* The state words hold the render target address, so a new image means a new
+ * shader. Compile it once with sentinels in their place and patch the copies:
+ * applications that create images all the time (GTK offscreens, swapchains of a
+ * window being resized) spent half of the frame in the compiler.
+ */
+struct pvr_usc_binary *
+pvr_usc_cache_get_eot(struct pvr_usc_cache *cache,
+                      struct pvr_eot_props *props,
+                      const struct pvr_device_info *dev_info)
+{
+   const unsigned num_words =
+      props->emit_count * ROGUE_NUM_PBESTATE_STATE_WORDS;
+   uint32_t sentinels[PVR_MAX_COLOR_ATTACHMENTS *
+                      ROGUE_NUM_PBESTATE_STATE_WORDS];
+   struct pvr_eot_props template_props = *props;
+   struct pvr_usc_eot_key key;
+   struct pvr_usc_eot_entry *entry;
+   struct pvr_usc_binary *copy = NULL;
+
+   assert(!props->shared_words);
+   assert(props->emit_count <= PVR_MAX_COLOR_ATTACHMENTS);
+
+   memset(&key, 0, sizeof(key));
+   key.emit_count = props->emit_count | PVR_USC_EOT_TEMPLATE;
+   key.msaa_samples = props->msaa_samples;
+   key.num_output_regs = props->num_output_regs;
+   memcpy(key.tile_buffer_addrs,
+          props->tile_buffer_addrs,
+          sizeof(key.tile_buffer_addrs));
+
+   for (unsigned w = 0; w < num_words; w++)
+      sentinels[w] = pvr_usc_eot_sentinel(w);
+   template_props.state_words = sentinels;
+
+   simple_mtx_lock(&cache->mtx);
+
+   entry =
+      pvr_usc_cache_lookup_eot_locked(cache, &key, &template_props, dev_info);
+   if (!entry)
+      goto out_unlock;
+
+   if (!entry->patchable) {
+      key.emit_count = props->emit_count;
+      memcpy(key.state_words,
+             props->state_words,
+             num_words * sizeof(uint32_t));
+
+      entry = pvr_usc_cache_lookup_eot_locked(cache, &key, props, dev_info);
+      if (!entry)
+         goto out_unlock;
+   }
+
+   copy = malloc(sizeof(*copy) + entry->binary->size);
+   if (!copy)
+      goto out_unlock;
+
+   memcpy(copy, entry->binary, sizeof(*copy) + entry->binary->size);
+
+   if (entry->patchable) {
+      for (unsigned w = 0; w < num_words; w++) {
+         memcpy(&copy->data[entry->patch_offsets[w]],
+                &props->state_words[w],
+                sizeof(uint32_t));
+      }
+   }
+
+   if (debug_get_bool_option("PVR_T220_EOT_CHECK", false)) {
+      pco_shader *eot = pvr_usc_eot(cache->ctx, props, dev_info);
+      const bool same =
+         pco_shader_binary_size(eot) == copy->size &&
+         pco_shader_data(eot)->common.temps == copy->temps &&
+         !memcmp(pco_shader_binary_data(eot), copy->data, copy->size);
+
+      fprintf(stderr,
+              "EOT_CHECK patchable %d emits %u size %u: %s\n",
+              entry->patchable,
+              props->emit_count,
+              copy->size,
+              same ? "same" : "DIFFERENT");
+      ralloc_free(eot);
+   }
+
+out_unlock:
+   simple_mtx_unlock(&cache->mtx);
+
+   return copy;
+}
+
+pco_shader *pvr_usc_cache_get_loadop(struct pvr_usc_cache *cache,
+                                     struct pvr_load_op *load_op)
+{
+   const struct usc_mrt_setup *mrt_setup =
+      load_op->clears_loads_state.mrt_setup;
+   struct pvr_usc_loadop_key key;
+   struct pvr_usc_loadop_entry *entry;
+   pco_shader *shader = NULL;
+
+   memset(&key, 0, sizeof(key));
+   key.rt_clear_mask = load_op->clears_loads_state.rt_clear_mask;
+   key.rt_load_mask = load_op->clears_loads_state.rt_load_mask;
+   key.rt_2d_view_3d_mask = load_op->clears_loads_state.rt_2d_view_3d_mask;
+   key.unresolved_msaa_mask = load_op->clears_loads_state.unresolved_msaa_mask;
+   key.depth_clear_to_reg = load_op->clears_loads_state.depth_clear_to_reg;
+   key.num_render_targets = mrt_setup->num_render_targets;
+
+   assert(mrt_setup->num_render_targets <= ARRAY_SIZE(key.rt));
+
+   const uint32_t used = key.rt_clear_mask | key.rt_load_mask;
+   for (uint32_t i = 0; i < ARRAY_SIZE(key.rt); i++) {
+      if (used & BITFIELD_BIT(i))
+         key.rt[i].format = load_op->clears_loads_state.dest_vk_format[i];
+
+      if (i < mrt_setup->num_render_targets) {
+         const struct usc_mrt_resource *res = &mrt_setup->mrt_resources[i];
+         const bool is_reg = res->type == USC_MRT_RESOURCE_TYPE_OUTPUT_REG;
+
+         key.rt[i].type = res->type;
+         key.rt[i].intermediate_size = res->intermediate_size;
+         key.rt[i].location = is_reg ? res->reg.output_reg
+                                     : res->mem.tile_buffer;
+         key.rt[i].offset = is_reg ? res->reg.offset : res->mem.offset_dw;
+      }
+   }
+
+   simple_mtx_lock(&cache->mtx);
+
+   struct hash_entry *he = _mesa_hash_table_search(cache->loadop, &key);
+   if (he) {
+      entry = he->data;
+   } else {
+      entry = rzalloc(cache, struct pvr_usc_loadop_entry);
+      if (!entry)
+         goto out_unlock;
+
+      load_op->num_tile_buffers = 0;
+      entry->key = key;
+      entry->shader = pvr_uscgen_loadop(cache->ctx, load_op);
+      ralloc_steal(entry, entry->shader);
+      entry->const_shareds_count = load_op->const_shareds_count;
+      entry->shareds_count = load_op->shareds_count;
+      entry->num_tile_buffers = load_op->num_tile_buffers;
+
+      _mesa_hash_table_insert(cache->loadop, &entry->key, entry);
+   }
+
+   load_op->const_shareds_count = entry->const_shareds_count;
+   load_op->shareds_count = entry->shareds_count;
+   load_op->num_tile_buffers = entry->num_tile_buffers;
+   shader = entry->shader;
+
+out_unlock:
+   simple_mtx_unlock(&cache->mtx);
+
+   return shader;
 }

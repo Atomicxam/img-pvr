@@ -40,6 +40,9 @@
 #include "vk_alloc.h"
 #include "vk_log.h"
 
+/* Scratch buffers up to this size are reused by renders of any smaller size. */
+#define PVR_SPM_SCRATCH_BUFFER_KEEP_SIZE (16ULL * 1024 * 1024)
+
 struct pvr_spm_scratch_buffer {
    uint32_t ref_count;
    struct pvr_bo *bo;
@@ -137,6 +140,9 @@ void pvr_spm_scratch_buffer_release(struct pvr_device *device,
    struct pvr_spm_scratch_buffer_store *store =
       &device->spm_scratch_buffer_store;
 
+   if (!buffer)
+      return;
+
    simple_mtx_lock(&store->mtx);
 
    pvr_spm_scratch_buffer_release_locked(device, buffer);
@@ -183,8 +189,18 @@ VkResult pvr_spm_scratch_buffer_get_buffer(
     * Thus we can safely use the same scratch buffer across multiple
     * framebuffers as the scratch buffer is only used during PRs and only one PR
     * can ever be executed at any one time.
+    *
+    * A bigger buffer than needed works too. Going by the exact size made every
+    * change of render size allocate and clear a new one, 4 MB for a full
+    * screen. Don't hold on to a huge one for small renders, though, unless
+    * recorded renders still reference it: dropping it then frees nothing, and
+    * the next big render allocates yet another one. Alternating big and small
+    * renders in a command buffer used up all the memory that way.
     */
-   if (store->head_ref && store->head_ref->size == size) {
+   if (store->head_ref && store->head_ref->size >= size &&
+       (store->head_ref->size <= PVR_SPM_SCRATCH_BUFFER_KEEP_SIZE ||
+        store->head_ref->size / 4 <= size ||
+        p_atomic_read(&store->head_ref->ref_count) > 1)) {
       buffer = store->head_ref;
    } else {
       VkResult result;
@@ -221,5 +237,5 @@ void pvr_spm_finish_bgobj_state(struct pvr_device *device,
                                 struct pvr_spm_bgobj_state *spm_bgobj_state)
 {
    pvr_bo_suballoc_free(spm_bgobj_state->pds_texture_data_upload);
-   pvr_bo_free(device, spm_bgobj_state->consts_buffer);
+   pvr_bo_suballoc_free(spm_bgobj_state->consts_buffer);
 }
