@@ -23,6 +23,7 @@
 
 #include "pvr_srv_job_transfer.h"
 
+#include "t220_submit_stats.h"
 #include "util/os_file.h"
 
 #include "vk_log.h"
@@ -203,6 +204,9 @@ VkResult PVR_PER_ARCH(srv_winsys_transfer_submit)(
 
    job_num = submit_info->job_num;
 
+   static struct t220_submit_stats t220_stats;
+   uint64_t t220_run = 0, t220_start_ns = 0;
+
    do {
       result = pvr_srv_rgx_submit_transfer2(srv_ws->base.render_fd,
                                             srv_ctx->handle,
@@ -224,7 +228,9 @@ VkResult PVR_PER_ARCH(srv_winsys_transfer_submit)(
                                             NULL,
                                             NULL,
                                             &fence);
-   } while (result == VK_NOT_READY);
+   } while (result == VK_NOT_READY &&
+            t220_submit_retry(&t220_run, &t220_start_ns));
+   t220_submit_done(&t220_stats, "transfer", t220_run, t220_start_ns);
 
    if (result != VK_SUCCESS)
       goto end_close_in_fd;

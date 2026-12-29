@@ -49,6 +49,7 @@
 #include "util/compiler.h"
 #include "util/log.h"
 #include "util/macros.h"
+#include "t220_submit_stats.h"
 #include "util/os_file.h"
 #include "util/u_math.h"
 #include "vk_alloc.h"
@@ -870,6 +871,9 @@ VkResult PVR_PER_ARCH(srv_winsys_render_submit)(
       frag_sync_update_value = ++current_sync_value;
    }
 
+   static struct t220_submit_stats t220_stats;
+   uint64_t t220_run = 0, t220_start_ns = 0;
+
    do {
       /* The fw allows the ZS and MSAA scratch buffers to be lazily allocated in
        * which case we need to provide a status update (i.e. if they are
@@ -927,7 +931,9 @@ VkResult PVR_PER_ARCH(srv_winsys_render_submit)(
                                         0,
                                         0,
                                         0);
-   } while (result == VK_NOT_READY);
+   } while (result == VK_NOT_READY &&
+            t220_submit_retry(&t220_run, &t220_start_ns));
+   t220_submit_done(&t220_stats, "render", t220_run, t220_start_ns);
 
    if (result != VK_SUCCESS)
       goto end_close_in_fds;

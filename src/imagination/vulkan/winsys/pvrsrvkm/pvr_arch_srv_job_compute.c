@@ -23,6 +23,7 @@
 
 #include "pvr_srv_job_compute.h"
 
+#include "t220_submit_stats.h"
 #include "util/os_file.h"
 
 #include "vk_log.h"
@@ -163,6 +164,9 @@ VkResult PVR_PER_ARCH(srv_winsys_compute_submit)(
          return result;
    }
 
+   static struct t220_submit_stats t220_stats;
+   uint64_t t220_run = 0, t220_start_ns = 0;
+
    do {
       result = pvr_srv_rgx_kick_compute2(srv_ws->base.render_fd,
                                          srv_ctx->handle,
@@ -184,7 +188,9 @@ VkResult PVR_PER_ARCH(srv_winsys_compute_submit)(
                                          0U,
                                          "COMPUTE",
                                          &fence);
-   } while (result == VK_NOT_READY);
+   } while (result == VK_NOT_READY &&
+            t220_submit_retry(&t220_run, &t220_start_ns));
+   t220_submit_done(&t220_stats, "compute", t220_run, t220_start_ns);
 
    if (result != VK_SUCCESS)
       goto end_close_in_fd;
