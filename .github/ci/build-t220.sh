@@ -18,7 +18,7 @@ mkdir -p /work/bin
 if ! command -v llvm-config >/dev/null 2>&1; then
   ln -s "$(command -v llvm-config-23 || command -v llvm23-config)" /work/bin/llvm-config
 fi
-export PATH="/work/bin:$PATH"
+export PATH="/work/bin:/usr/lib/ninja-build/bin:$PATH"
 {
   clang --version
   llvm-config --version
@@ -44,7 +44,7 @@ meson setup build-tools /src "$@" \
   -Dmesa-clc=enabled -Dprecomp-compiler=enabled \
   -Dinstall-mesa-clc=true -Dinstall-precomp-compiler=true \
   --wrap-mode=nofallback
-meson compile -C build-tools -j 3 mesa_clc vtn_bindgen2 pco_clc pdsc_precomp
+meson compile -C build-tools -j 3 mesa_clc vtn_bindgen2 pco_clc pdsc_precomp:executable
 for tool in mesa_clc vtn_bindgen2 pco_clc pdsc_precomp; do
   binary="$(find build-tools -type f -name "$tool" -perm -111 -print)"
   test -n "$binary"
