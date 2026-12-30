@@ -655,40 +655,30 @@ VkResult pvr_GetEventStatus(VkDevice _device, VkEvent _event)
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
    VK_FROM_HANDLE(pvr_event, event, _event);
-   VkResult result;
 
    switch (event->state) {
-   case PVR_EVENT_STATE_SET_BY_DEVICE:
-      if (!event->sync)
-         return VK_EVENT_RESET;
-
-      result =
-         vk_sync_wait(&device->vk, event->sync, 0U, VK_SYNC_WAIT_COMPLETE, 0);
-      result = (result == VK_SUCCESS) ? VK_EVENT_SET : VK_EVENT_RESET;
-      break;
-
-   case PVR_EVENT_STATE_RESET_BY_DEVICE:
-      if (!event->sync)
-         return VK_EVENT_RESET;
-
-      result =
-         vk_sync_wait(&device->vk, event->sync, 0U, VK_SYNC_WAIT_COMPLETE, 0);
-      result = (result == VK_SUCCESS) ? VK_EVENT_RESET : VK_EVENT_SET;
-      break;
-
    case PVR_EVENT_STATE_SET_BY_HOST:
-      result = VK_EVENT_SET;
-      break;
-
+      return VK_EVENT_SET;
    case PVR_EVENT_STATE_RESET_BY_HOST:
-      result = VK_EVENT_RESET;
-      break;
+      return VK_EVENT_RESET;
+   case PVR_EVENT_STATE_SET_BY_DEVICE:
+   case PVR_EVENT_STATE_RESET_BY_DEVICE: {
+      if (!event->sync)
+         return VK_EVENT_RESET;
 
+      const VkResult result =
+         vk_sync_wait(&device->vk, event->sync, 0U, VK_SYNC_WAIT_COMPLETE, 0);
+      if (result != VK_SUCCESS && result != VK_TIMEOUT)
+         return result;
+
+      if (event->state == PVR_EVENT_STATE_SET_BY_DEVICE)
+         return result == VK_SUCCESS ? VK_EVENT_SET : VK_EVENT_RESET;
+
+      return result == VK_SUCCESS ? VK_EVENT_RESET : VK_EVENT_SET;
+   }
    default:
       UNREACHABLE("Event object in unknown state");
    }
-
-   return result;
 }
 
 VkResult pvr_SetEvent(VkDevice _device, VkEvent _event)
