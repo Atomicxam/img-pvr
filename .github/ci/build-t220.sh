@@ -81,3 +81,10 @@ cd /out/driver
 sha256sum ./* > ../SHA256SUMS
 cat ../SHA256SUMS
 sha256sum -c ../SHA256SUMS
+
+apk add --no-cache vulkan-loader-dev vulkan-headers
+"$CC" -std=c11 -Wall -Wextra -Werror -O2 /src/probe/host-event.c -o /out/host-event -lvulkan
+readelf -h /out/host-event | grep -E 'Machine:.*AArch64'
+readelf -d /out/host-event | grep -F 'libvulkan.so.1'
+cd /out
+sha256sum host-event > host-event.sha256
