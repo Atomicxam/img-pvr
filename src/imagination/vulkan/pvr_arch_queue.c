@@ -148,6 +148,7 @@ static VkResult pvr_queue_init(struct pvr_device *device,
    queue->query_ctx = query_ctx;
    queue->transfer_ctx = transfer_ctx;
 
+   queue->vk.preserve_signal_batch_boundaries = true;
    queue->vk.driver_submit = pvr_driver_queue_submit;
 
    return VK_SUCCESS;
@@ -937,76 +938,108 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
 
 static VkResult pvr_process_queue_signals(struct pvr_queue *queue,
                                           struct vk_sync_signal *signals,
-                                          uint32_t signal_count)
+                                          uint32_t signal_count,
+                                          bool last_signal_is_fence)
 {
    struct vk_sync_wait signal_waits[2 * PVR_JOB_TYPE_MAX + 1];
    struct pvr_device *device = queue->device;
-   VkResult result;
+   /* The previous batch is immutable until every sibling signal is submitted.
+    * batch_tail accumulates private snapshots, not application semaphores. */
+   struct vk_sync *batch_tail = NULL;
+   VkResult result = VK_SUCCESS;
 
    for (uint32_t signal_idx = 0; signal_idx < signal_count; signal_idx++) {
       struct vk_sync_signal *signal = &signals[signal_idx];
+      const bool is_fence = last_signal_is_fence && signal_idx == signal_count - 1;
       const enum pvr_pipeline_stage_bits signal_stage_src =
          pvr_stage_mask_src(signal->stage_mask);
       uint32_t wait_count = 0;
 
       for (uint32_t i = 0; i < PVR_JOB_TYPE_MAX; i++) {
-         /* Exception for query jobs since that's something internal,
-          * so the user provided syncs won't ever have it as a source stage.
-          */
          if (!(signal_stage_src & BITFIELD_BIT(i)) && i != PVR_JOB_TYPE_QUERY)
             continue;
-
          if (queue->last_job_signal_sync[i])
             signal_waits[wait_count++] = (struct vk_sync_wait){
                .sync = queue->last_job_signal_sync[i],
                .stage_mask = ~(VkPipelineStageFlags2)0,
-               .wait_value = 0,
             };
          if (queue->next_job_wait_sync[i])
             signal_waits[wait_count++] = (struct vk_sync_wait){
                .sync = queue->next_job_wait_sync[i],
                .stage_mask = ~(VkPipelineStageFlags2)0,
-               .wait_value = 0,
             };
       }
 
-      if (queue->last_signal_sync)
+      /* A fence covers all signals in its own batch as well as prior ones.
+       * Sibling semaphores instead depend only on the previous batch. */
+      struct vk_sync *prior = is_fence && batch_tail ? batch_tail :
+                              queue->last_signal_sync;
+      if (prior)
          signal_waits[wait_count++] = (struct vk_sync_wait){
-            .sync = queue->last_signal_sync,
-            .stage_mask = ~(VkPipelineStageFlags2)0,
-            .wait_value = 0,
+            .sync = prior, .stage_mask = ~(VkPipelineStageFlags2)0,
          };
 
-      /* The private sync has the same dependencies as the application signal,
-       * without retaining its potentially short-lived sync object. */
       struct vk_sync *next_signal_sync;
       result = vk_sync_create(&device->vk, &device->pdevice->ws->syncobj_type,
                               0U, 0UL, &next_signal_sync);
       if (result != VK_SUCCESS)
-         return result;
-      struct vk_sync_signal next_signal = { .sync = next_signal_sync,
-         .stage_mask = ~(VkPipelineStageFlags2)0, .signal_value = 0 };
+         goto fail;
+      struct vk_sync_signal next_signal = {
+         .sync = next_signal_sync, .stage_mask = ~(VkPipelineStageFlags2)0,
+      };
       result = device->ws->ops->null_job_submit(device->ws, signal_waits,
-                                                 wait_count, &next_signal);
+                                                wait_count, &next_signal);
+      if (result == VK_SUCCESS)
+         result = device->ws->ops->null_job_submit(device->ws, signal_waits,
+                                                   wait_count, signal);
       if (result != VK_SUCCESS) {
          vk_sync_destroy(&device->vk, next_signal_sync);
-         return result;
+         goto fail;
       }
 
-      result = device->ws->ops->null_job_submit(device->ws,
-                                                signal_waits,
-                                                wait_count,
-                                                signal);
-      if (result != VK_SUCCESS) {
+      if (!batch_tail || is_fence) {
+         if (batch_tail)
+            vk_sync_destroy(&device->vk, batch_tail);
+         batch_tail = next_signal_sync;
+      } else {
+         struct vk_sync *joined;
+         result = vk_sync_create(&device->vk, &device->pdevice->ws->syncobj_type,
+                                 0U, 0UL, &joined);
+         if (result != VK_SUCCESS) {
+            vk_sync_destroy(&device->vk, next_signal_sync);
+            goto fail;
+         }
+         struct vk_sync_wait join_waits[2] = {
+            { .sync = batch_tail, .stage_mask = ~(VkPipelineStageFlags2)0 },
+            { .sync = next_signal_sync, .stage_mask = ~(VkPipelineStageFlags2)0 },
+         };
+         struct vk_sync_signal join_signal = {
+            .sync = joined, .stage_mask = ~(VkPipelineStageFlags2)0,
+         };
+         result = device->ws->ops->null_job_submit(device->ws, join_waits,
+                                                   ARRAY_SIZE(join_waits),
+                                                   &join_signal);
          vk_sync_destroy(&device->vk, next_signal_sync);
-         return result;
+         if (result != VK_SUCCESS) {
+            vk_sync_destroy(&device->vk, joined);
+            goto fail;
+         }
+         vk_sync_destroy(&device->vk, batch_tail);
+         batch_tail = joined;
       }
-      if (queue->last_signal_sync)
-         vk_sync_destroy(&device->vk, queue->last_signal_sync);
-      queue->last_signal_sync = next_signal_sync;
    }
 
+   if (batch_tail) {
+      if (queue->last_signal_sync)
+         vk_sync_destroy(&device->vk, queue->last_signal_sync);
+      queue->last_signal_sync = batch_tail;
+   }
    return VK_SUCCESS;
+
+fail:
+   if (batch_tail)
+      vk_sync_destroy(&device->vk, batch_tail);
+   return result;
 }
 
 static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
@@ -1125,7 +1158,8 @@ static VkResult pvr_driver_queue_submit(struct vk_queue *queue,
 
    result = pvr_process_queue_signals(driver_queue,
                                       submit->signals,
-                                      submit->signal_count);
+                                      submit->signal_count,
+                                      submit->last_signal_is_fence);
    if (result != VK_SUCCESS)
       goto submit_failed;
 

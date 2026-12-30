@@ -71,6 +71,9 @@ struct vk_queue {
    VkResult (*driver_submit)(struct vk_queue *queue,
                              struct vk_queue_submit *submit);
 
+   /* Drivers needing signal batch boundaries can opt out of merging them. */
+   bool preserve_signal_batch_boundaries;
+
    struct {
       /** Current submit mode
        *
@@ -274,6 +277,8 @@ struct vk_queue_submit {
    uint32_t wait_count;
    uint32_t command_buffer_count;
    uint32_t signal_count;
+   /* The final signal is a submission fence, not a semaphore. */
+   bool last_signal_is_fence;
 
    uint32_t buffer_bind_count;
    uint32_t image_opaque_bind_count;

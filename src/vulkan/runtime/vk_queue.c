@@ -61,6 +61,7 @@ vk_queue_init(struct vk_queue *queue, struct vk_device *device,
    list_addtail(&queue->link, &device->queues);
 
    queue->flags = pCreateInfo->flags;
+   queue->preserve_signal_batch_boundaries = false;
    queue->queue_family_index = pCreateInfo->queueFamilyIndex;
 
    assert(index_in_family < pCreateInfo->queueCount);
@@ -427,6 +428,11 @@ vk_queue_submits_merge(struct vk_queue *queue,
                        struct vk_queue_submit *first,
                        struct vk_queue_submit *second)
 {
+   /* Some drivers need the original boundaries between signal batches. */
+   if (queue->preserve_signal_batch_boundaries &&
+       first->signal_count && second->signal_count)
+      return NULL;
+
    /* Don't merge if there are signals in between: see 'Signal operation order' */
    if (first->signal_count > 0 &&
        (second->command_buffer_count ||
@@ -489,6 +495,9 @@ vk_queue_submits_merge(struct vk_queue *queue,
    typed_memcpy(&merged->command_buffers[first->command_buffer_count],
                 second->command_buffers, second->command_buffer_count);
 
+   merged->last_signal_is_fence = second->last_signal_is_fence ||
+                                  (second->signal_count == 0 &&
+                                   first->last_signal_is_fence);
    merged->signal_count = first->signal_count + second->signal_count;
    typed_memcpy(merged->signals, first->signals, first->signal_count);
    typed_memcpy(&merged->signals[first->signal_count], second->signals, second->signal_count);
@@ -941,8 +950,10 @@ vk_queue_submit_create(struct vk_queue *queue,
          goto fail;
    }
 
-   if (info->fence != NULL)
+   if (info->fence != NULL) {
       vk_queue_submit_add_fence_signal(queue, submit, info->fence);
+      submit->last_signal_is_fence = true;
+   }
 
    assert(signal_count == submit->signal_count);
 
